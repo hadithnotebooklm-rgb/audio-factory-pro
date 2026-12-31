@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "6.1"
+APP_VERSION = "6.2"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 INSTANCE_TOKEN = secrets.token_urlsafe(24)
@@ -657,6 +657,7 @@ def probe_media(path: Path, full: bool = False) -> dict[str, Any]:
         "has_audio": False,
         "has_video": False,
         "audio_streams": [],
+        "chapters": [],
         "tags": {},
     }
     try:
@@ -667,16 +668,18 @@ def probe_media(path: Path, full: bool = False) -> dict[str, Any]:
         pass
 
     try:
+        ffprobe_cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries",
+            "format=format_name,format_long_name,duration,bit_rate,size:format_tags:"
+            "stream=index,codec_type,codec_name,sample_rate,channels,channel_layout,bit_rate,duration:stream_tags=language,title",
+        ]
+        if full:
+            ffprobe_cmd += ["-show_chapters"]
+        ffprobe_cmd += ["-of", "json", str(path)]
         res = subprocess.run(
-            [
-                "ffprobe",
-                "-v", "error",
-                "-show_entries",
-                "format=format_name,format_long_name,duration,bit_rate,size:format_tags:"
-                "stream=index,codec_type,codec_name,sample_rate,channels,channel_layout,bit_rate,duration:stream_tags=language,title",
-                "-of", "json",
-                str(path),
-            ],
+            ffprobe_cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -730,6 +733,23 @@ def probe_media(path: Path, full: bool = False) -> dict[str, Any]:
             if full:
                 tags = fmt.get("tags") or {}
                 info["tags"] = {str(k): safe_meta_value(v, 200) for k, v in list(tags.items())[:20]}
+                raw_ch = data.get("chapters") or []
+                parsed_ch = []
+                for idx, ch in enumerate(raw_ch[:120]):
+                    try:
+                        st_s = float(ch.get("start_time") or 0.0)
+                        en_s = float(ch.get("end_time") or 0.0)
+                        ch_title = safe_meta_value((ch.get("tags") or {}).get("title") or f"Chapter {idx + 1}", 80)
+                        parsed_ch.append({
+                            "index": idx + 1,
+                            "start": round(st_s, 2),
+                            "end": round(en_s, 2),
+                            "start_hms": format_hms(st_s),
+                            "title": ch_title,
+                        })
+                    except (TypeError, ValueError):
+                        continue
+                info["chapters"] = parsed_ch
     except Exception:
         pass
     return info
@@ -751,6 +771,39 @@ def parse_time_to_seconds(t_str: str) -> float | None:
     if parts[1] >= 60 or parts[2] >= 60:
         return None
     return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def parse_chapter_lines(raw_text: str, total_duration: float) -> list[dict[str, Any]]:
+    """يحلّل أسطر الفصول الزمنية مثل: '00:12:30 الباب الأول' أو '[01:25] المقدمة'."""
+    entries: list[tuple[float, str]] = []
+    for raw_line in str(raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^[\[\(]?\s*(\d{1,4}(?::\d{2}){1,2}(?:\.\d{1,3})?)\s*[\]\)]?\s*[-–—:|]*\s*(.*)$", line)
+        if not m:
+            continue
+        sec = parse_time_to_seconds(m.group(1))
+        if sec is None:
+            continue
+        if total_duration > 0 and sec >= total_duration - 0.5:
+            continue
+        title = safe_stem(m.group(2)) if m.group(2).strip() else ""
+        entries.append((sec, title))
+    if not entries:
+        return []
+    entries.sort(key=lambda x: x[0])
+    # إزالة التكرارات المتقاربة جداً (< 1 ثانية)
+    dedup: list[tuple[float, str]] = []
+    for sec, title in entries:
+        if not dedup or (sec - dedup[-1][0]) >= 1.0:
+            dedup.append((sec, title))
+    out: list[dict[str, Any]] = []
+    for idx, (st_s, title) in enumerate(dedup[:120]):
+        en_s = dedup[idx + 1][0] if idx + 1 < len(dedup) else (total_duration if total_duration > 0 else None)
+        label = title or f"chapter_{idx + 1:02d}"
+        out.append({"index": idx + 1, "start": st_s, "end": en_s, "title": label})
+    return out
 
 
 def build_atempo_filter(speed: float) -> str:
@@ -1123,7 +1176,8 @@ def execute_job_worker(
             audio_track = safe_parse_int(cfg.get("audio_track", 0), 0, 0, max(0, len(media["audio_streams"]) - 1))
             track_map = f"0:a:{audio_track}"
 
-            stem = safe_stem(job.orig_name)
+            raw_custom_name = str(cfg.get("custom_name") or "").strip()
+            stem = safe_stem(raw_custom_name) if raw_custom_name else safe_stem(job.orig_name)
             channel_mode = str(cfg.get("channel_mode", "")).lower()
             if channel_mode not in ("auto", "mono", "stereo", "keep"):
                 # توافق عكسي مع خيار mono المنطقي
@@ -1136,6 +1190,9 @@ def execute_job_worker(
             volume_db = safe_parse_float(cfg.get("volume_db", 0), 0.0, -24.0, 24.0)
             auto_limiter = bool(cfg.get("auto_limiter", True))
             norm_toggle = bool(cfg.get("norm_toggle", False))
+            noise_gate = bool(cfg.get("noise_gate", False))
+            deesser_warm = bool(cfg.get("deesser_warm", False))
+            loudnorm_target = safe_parse_int(cfg.get("loudnorm_target", -16), -16, -24, -10)
             fast_speech_mode = bool(cfg.get("fast_mode", True))
             mp3_mode = str(cfg.get("mp3_mode", "cbr")).lower()
             mp3_vbr_q = safe_parse_int(cfg.get("mp3_vbr_q", 5), 5, 0, 9)
@@ -1159,6 +1216,8 @@ def execute_job_worker(
                 or (0 < lowpass_hz < 20000)
                 or abs(volume_db) >= 0.1
                 or norm_toggle
+                or noise_gate
+                or deesser_warm
             )
 
             def resolve_use_mono(suggested_mono: bool = False) -> tuple[bool, int]:
@@ -1207,7 +1266,7 @@ def execute_job_worker(
                     elif clean_preset == "normalize_only":
                         flts.append("dynaudnorm=f=150:g=15:p=0.9")
                     elif clean_preset == "loudnorm_broadcast":
-                        flts.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+                        flts.append(f"loudnorm=I={loudnorm_target}:TP=-1.5:LRA=11")
                     elif clean_preset == "dehum_50hz":
                         flts.append("bandreject=f=50:width_type=q:w=10")
                         flts.append("bandreject=f=100:width_type=q:w=15")
@@ -1231,6 +1290,10 @@ def execute_job_worker(
                             flts.append(f"lowpass=f={lowpass_hz}")
                     if denoise_nr > 0:
                         flts.append(f"afftdn=nr={denoise_nr}:nf=-38")
+                    if deesser_warm:
+                        flts.append("equalizer=f=6500:t=q:w=2.0:g=-3.5")
+                    if noise_gate:
+                        flts.append("agate=threshold=-42dB:ratio=3:attack=15:release=180")
                     if norm_toggle and "dynaudnorm" not in ",".join(flts) and "loudnorm" not in ",".join(flts):
                         flts.append("dynaudnorm=f=150:g=15:p=0.9")
                     if abs(volume_db) >= 0.1:
@@ -1555,7 +1618,56 @@ def execute_job_worker(
                 parts_dir.mkdir(exist_ok=True)
                 target_ext = out_fmt
 
-                if overlap_sec >= 0.1:
+                if split_by == "chapters":
+                    chapters_text = str(cfg.get("chapters_text") or "")
+                    ch_list = parse_chapter_lines(chapters_text, duration)
+                    if not ch_list:
+                        raise ValueError("اكتب فصلاً واحداً على الأقل بصيغة صحيحة مثل:\n00:00:00 المقدمة\n00:12:30 الباب الأول")
+                    ext_use = pick_copy_ext(job.orig_name, media["codec"], out_fmt) if fast_copy else out_fmt
+                    target_ext = ext_use
+                    _, ch_ov = resolve_use_mono(False)
+                    flts = build_audio_filters()
+                    for ch in ch_list:
+                        with job.lock:
+                            if job.cancel_requested:
+                                ok = False
+                                err = "تم إلغاء العملية فوراً."
+                                break
+                            job.message = f"جاري قص الفصل {ch['index']} من {len(ch_list)}: {ch['title']}..."
+                        p_start = max(0.0, float(ch["start"]) - (overlap_sec if ch["index"] > 1 else 0.0))
+                        p_end = ch["end"]
+                        if p_end is not None and duration > 0:
+                            p_end = min(duration, float(p_end) + overlap_sec)
+                        p_dur = (p_end - p_start) if p_end is not None else max(1.0, duration - p_start)
+                        pf = parts_dir / f"{ch['index']:02d}_{ch['title']}.{ext_use}"
+                        if fast_copy:
+                            args = ["-ss", f"{p_start:.3f}", "-i", str(in_path)]
+                            if p_end is not None:
+                                args += ["-t", f"{max(0.5, p_dur):.3f}"]
+                            args += ["-map", track_map, "-vn", "-sn", "-dn", "-c:a", "copy"]
+                            if ext_use == "m4a":
+                                args += ["-movflags", "+faststart"]
+                            args.append(str(pf))
+                            ok, err, _ = run_ffmpeg_with_progress(job, args, p_dur, threads=threads)
+                            if (not ok or not pf.exists() or pf.stat().st_size < 128) and not job.cancel_requested:
+                                pf.unlink(missing_ok=True)
+                                args_fb = ["-ss", f"{p_start:.3f}", "-i", str(in_path)]
+                                if p_end is not None:
+                                    args_fb += ["-t", f"{max(0.5, p_dur):.3f}"]
+                                args_fb += [*build_codec_args(out_fmt, bitrate_kbps, ch_ov, flts), str(parts_dir / f"{ch['index']:02d}_{ch['title']}.{out_fmt}")]
+                                target_ext = out_fmt
+                                ok, err, _ = run_ffmpeg_with_progress(job, args_fb, p_dur, threads=threads)
+                        else:
+                            args = ["-ss", f"{p_start:.3f}", "-i", str(in_path)]
+                            if p_end is not None:
+                                args += ["-t", f"{max(0.5, p_dur):.3f}"]
+                            args += [*build_codec_args(out_fmt, bitrate_kbps, ch_ov, flts), str(pf)]
+                            ok, err, _ = run_ffmpeg_with_progress(job, args, p_dur, threads=threads)
+                        if not ok:
+                            break
+                        with job.lock:
+                            job.progress = min(96.0, (ch["index"] / len(ch_list)) * 96.0)
+                elif overlap_sec >= 0.1:
                     if duration <= 1:
                         raise ValueError("تعذر قياس مدة الملف لتفعيل التداخل بين الأجزاء.")
                     n_est = max(1, int(math.ceil(duration / chunk_secs)))
@@ -1919,6 +2031,12 @@ def execute_job_worker(
                     for br in (16, 24, 32, 48, 64, 96, 128, 192):
                         estimates[f"{br}k"] = format_size(int((br * 1000 / 8) * duration))
 
+                suggested_sil_db = -35
+                if mean_vol is not None and mean_vol > -80.0:
+                    suggested_sil_db = max(-60, min(-20, int(math.floor(mean_vol - 8.0))))
+                elif max_vol is not None and max_vol > -80.0:
+                    suggested_sil_db = max(-60, min(-20, int(math.floor(max_vol - 16.0))))
+
                 report_data = {
                     "filename": job.orig_name,
                     "format": media["format_name"],
@@ -1932,9 +2050,11 @@ def execute_job_worker(
                     "channel_layout": media["channel_layout"],
                     "has_video": media["has_video"],
                     "audio_streams": media["audio_streams"],
+                    "chapters": media["chapters"],
                     "tags": media["tags"],
                     "mean_volume_db": mean_vol,
                     "max_volume_db": max_vol,
+                    "suggested_silence_db": suggested_sil_db,
                     "silence_count": len(sil_durs),
                     "silence_total_sec": total_sil,
                     "silence_total_hms": format_hms(total_sil),
@@ -1955,12 +2075,18 @@ def execute_job_worker(
                     f"مسارات الصوت: {len(media['audio_streams'])}",
                     f"متوسط شدة الصوت (Mean): {mean_vol if mean_vol is not None else 'N/A'} dB",
                     f"أعلى قمة صوت (Peak): {max_vol if max_vol is not None else 'N/A'} dB",
+                    f"حساسية حذف الصمت المقترحة: {suggested_sil_db} dB",
                     f"فترات الصمت (>=1ث عند {sil_thresh}dB): {len(sil_durs)} فترة — المجموع {format_hms(total_sil)} ({sil_pct}%)",
                     "",
                     "--- الحجم المتوقع بعد التحويل ---",
                 ]
                 for k, v in estimates.items():
                     lines.append(f"  {k}: ≈ {v}")
+                if media["chapters"]:
+                    lines.append("")
+                    lines.append("--- الفصول المدمجة (Chapters) ---")
+                    for ch in media["chapters"]:
+                        lines.append(f"  {ch['start_hms']} {ch['title']}")
                 if media["tags"]:
                     lines.append("")
                     lines.append("--- بيانات التعريف (Metadata) ---")
@@ -2023,12 +2149,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="theme-color" content="#070d19" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="af-token" content="__AF_TOKEN__" />
-<title>مصنع الصوتيات Pro v6.1</title>
+<title>مصنع الصوتيات Pro v6.2</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏭</text></svg>" />
 <style>
   :root {
@@ -2039,31 +2165,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --accent: #14b8a6;
     --blue: #38bdf8;
     --gold: #f59e0b;
-    --purple: #a78bfa;
     --text: #f1f5f9;
     --muted: #94a3b8;
     --ok: #22c55e;
     --danger: #ef4444;
   }
-  * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif; }
-  body {
-    margin: 0; padding: 12px;
-    background: radial-gradient(circle at top right, #132347 0%, var(--bg) 55%);
-    color: var(--text); min-height: 100vh;
+  *, *::before, *::after {
+    box-sizing: border-box;
+    font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
   }
-  .wrap { max-width: 680px; margin: 0 auto; padding-bottom: 42px; }
+  html, body {
+    margin: 0; padding: 0;
+    max-width: 100%; overflow-x: hidden;
+    background: radial-gradient(circle at top right, #132347 0%, var(--bg) 55%) var(--bg);
+    color: var(--text); min-height: 100vh;
+    -webkit-text-size-adjust: 100%;
+  }
+  body { padding: 12px 12px 56px; }
+  .wrap { width: 100%; max-width: 700px; margin: 0 auto; min-width: 0; }
   header { text-align: center; margin-bottom: 12px; }
-  header h1 { margin: 0 0 4px; font-size: 1.48rem; }
-  header p { margin: 0; font-size: 0.82rem; color: var(--muted); }
-  .top-bar { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  header h1 { margin: 0 0 4px; font-size: 1.44rem; line-height: 1.3; }
+  header p { margin: 0; font-size: 0.81rem; color: var(--muted); line-height: 1.45; }
+  .top-bar { display: flex; justify-content: center; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
   .pill {
-    padding: 4px 10px; border-radius: 999px; font-size: 0.74rem;
+    padding: 5px 10px; border-radius: 999px; font-size: 0.74rem; line-height: 1.25;
     background: rgba(20,184,166,0.14); color: var(--accent);
     border: 1px solid rgba(20,184,166,0.35);
+    max-width: 100%; overflow-wrap: anywhere;
   }
   .pill-btn {
     cursor: pointer; background: rgba(245,158,11,0.12);
-    color: var(--gold); border-color: rgba(245,158,11,0.35);
+    color: var(--gold); border: 1px solid rgba(245,158,11,0.38);
+    font-weight: 700; touch-action: manipulation;
+  }
+  .pill-new {
+    cursor: pointer; background: rgba(56,189,248,0.14);
+    color: var(--blue); border: 1px solid rgba(56,189,248,0.45);
+    font-weight: 700; touch-action: manipulation;
   }
   .pill-info {
     background: rgba(56,189,248,0.12); color: var(--blue); border-color: rgba(56,189,248,0.35);
@@ -2072,167 +2210,222 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: var(--card); border: 1px solid var(--border);
     border-radius: 16px; padding: 14px; margin-bottom: 12px;
     box-shadow: 0 10px 25px rgba(0,0,0,0.32);
+    width: 100%; min-width: 0; overflow: hidden;
   }
   .src-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+  .src-switch > * { min-width: 0; }
   .src-btn {
-    padding: 9px 6px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--card-2); color: var(--muted); font-size: 0.8rem;
-    font-weight: 700; cursor: pointer; text-align: center;
+    padding: 10px 6px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card-2); color: var(--muted); font-size: 0.79rem;
+    font-weight: 700; cursor: pointer; text-align: center; line-height: 1.3;
+    touch-action: manipulation; width: 100%;
   }
   .src-btn.active { background: rgba(56,189,248,0.16); color: var(--blue); border-color: var(--blue); }
   .dropzone {
     border: 2px dashed #334155; border-radius: 12px; padding: 18px 12px;
     text-align: center; cursor: pointer; background: var(--card-2); display: block;
-    transition: border-color 0.2s, background 0.2s;
+    transition: border-color 0.2s, background 0.2s; width: 100%; min-width: 0;
   }
   .dropzone.drag { border-color: var(--accent); background: rgba(20,184,166,0.12); }
   .dropzone input { display: none; }
   .file-meta {
-    margin-top: 10px; font-size: 0.83rem; color: var(--gold);
-    font-weight: 600; line-height: 1.5; word-break: break-word;
+    margin-top: 10px; font-size: 0.82rem; color: var(--gold);
+    font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; word-break: break-word;
   }
   .probe-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
   .pbadge {
     font-size: 0.72rem; padding: 2px 8px; border-radius: 6px;
     background: #172542; color: #cbd5e1; border: 1px solid var(--border);
+    max-width: 100%; overflow-wrap: anywhere;
   }
-  audio { width: 100%; margin-top: 10px; border-radius: 8px; height: 40px; }
-  .tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }
-  @media (max-width: 520px) { .tabs { grid-template-columns: repeat(2, 1fr); } }
+  audio { display: block; width: 100%; max-width: 100%; margin-top: 10px; border-radius: 8px; height: 42px; }
+  .tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; }
+  @media (max-width: 540px) { .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .tab {
-    padding: 9px 4px; border-radius: 10px; border: 1px solid var(--border);
+    padding: 9px 5px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--card-2); color: var(--muted); font-weight: 700;
-    font-size: 0.76rem; cursor: pointer; text-align: center; user-select: none;
+    font-size: 0.77rem; cursor: pointer; text-align: center; user-select: none;
+    line-height: 1.3; min-width: 0; width: 100%; touch-action: manipulation;
   }
   .tab.active { background: var(--accent); color: #042f2e; border-color: var(--accent); }
-  .ratio-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0; }
-  .ratio-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 6px 0; }
-  @media (max-width: 480px) { .ratio-grid-4 { grid-template-columns: repeat(2, 1fr); } }
+  .info-bar-btn {
+    margin: 0 0 10px; width: 100%; padding: 9px 10px; border-radius: 10px;
+    border: 1px solid var(--border); background: #172542; color: var(--blue);
+    font-size: 0.78rem; font-weight: 700; cursor: pointer; line-height: 1.35;
+    touch-action: manipulation;
+  }
+  .info-bar-btn.active { background: rgba(56,189,248,0.22); border-color: var(--blue); color: #e0f2fe; }
+  .ratio-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 8px 0; }
+  .ratio-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0; }
+  @media (max-width: 480px) { .ratio-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .ratio-btn, .preset-chip {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 9px 5px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--card-2); color: var(--text); font-size: 0.77rem;
-    font-weight: 700; cursor: pointer; text-align: center;
+    font-weight: 700; cursor: pointer; text-align: center; line-height: 1.3;
+    min-width: 0; width: 100%; touch-action: manipulation;
   }
   .ratio-btn.active, .preset-chip.active {
     border-color: var(--gold); background: rgba(245,158,11,0.16); color: var(--gold);
   }
   .ratio-sub { display: block; font-size: 0.7rem; color: var(--muted); margin-top: 2px; font-weight: 400; }
-  label { display: block; font-size: 0.8rem; color: var(--muted); margin: 9px 0 4px; }
-  select, input[type="text"], input[type="number"], input[type="search"] {
-    width: 100%; padding: 9px 10px; border-radius: 10px;
-    border: 1px solid var(--border); background: var(--card-2);
-    color: #fff; font-size: 0.9rem;
+  label { display: block; font-size: 0.79rem; color: var(--muted); margin: 9px 0 4px; line-height: 1.35; }
+  .lbl-row {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 8px; margin: 9px 0 4px; min-width: 0;
   }
-  input[type="range"] { width: 100%; accent-color: var(--accent); }
-  .range-val { color: var(--blue); font-weight: 700; float: left; font-size: 0.8rem; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  @media (max-width: 480px) { .row-3 { grid-template-columns: 1fr 1fr; } }
+  .lbl-row label { margin: 0; min-width: 0; flex: 1; }
+  .range-val {
+    color: var(--blue); font-weight: 700; font-size: 0.78rem;
+    white-space: nowrap; flex-shrink: 0; direction: ltr;
+  }
+  select, input[type="text"], input[type="number"], input[type="search"], textarea {
+    display: block; width: 100%; max-width: 100%; min-width: 0;
+    padding: 9px 10px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--card-2);
+    color: #fff; font-size: 0.89rem;
+  }
+  textarea { resize: vertical; min-height: 92px; line-height: 1.5; font-family: ui-monospace, monospace; }
+  input[type="range"] { display: block; width: 100%; max-width: 100%; margin: 2px 0 4px; accent-color: var(--accent); }
+  .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
+  .row > * { min-width: 0; }
+  @media (max-width: 390px) { .row.stack-xs { grid-template-columns: minmax(0, 1fr); } }
+  .flex-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+  .flex-row > * { flex: 1 1 160px; min-width: 0; }
   .mini-btn {
-    margin-top: 6px; width: 100%; padding: 8px; border-radius: 8px;
+    margin-top: 6px; width: 100%; padding: 8px 10px; border-radius: 8px;
     border: 1px solid var(--border); background: #172542; color: var(--blue);
-    font-size: 0.77rem; font-weight: 700; cursor: pointer;
+    font-size: 0.77rem; font-weight: 700; cursor: pointer; line-height: 1.35;
+    touch-action: manipulation; overflow-wrap: anywhere;
   }
   .mini-btn-inline {
-    padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border);
+    padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
     background: #172542; color: var(--text); font-size: 0.75rem; cursor: pointer;
+    flex-shrink: 0; touch-action: manipulation; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center;
   }
-  .mini-btn-danger { color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+  .mini-btn-inline:disabled { opacity: 0.35; cursor: not-allowed; }
+  .mini-btn-danger { color: #fca5a5; border-color: rgba(239,68,68,0.42); }
+  .mini-btn-ok { color: #86efac; border-color: rgba(34,197,94,0.42); }
   .check {
-    display: flex; align-items: center; gap: 8px; margin-top: 9px;
-    font-size: 0.82rem; color: var(--text); cursor: pointer;
+    display: flex; align-items: flex-start; gap: 8px; margin-top: 9px;
+    font-size: 0.81rem; color: var(--text); cursor: pointer; line-height: 1.4;
   }
-  .check input { width: 17px; height: 17px; accent-color: var(--accent); flex-shrink: 0; }
+  .check input { width: 17px; height: 17px; margin-top: 1px; accent-color: var(--accent); flex-shrink: 0; }
   details {
     margin-top: 10px; background: var(--card-2); border: 1px solid var(--border);
-    border-radius: 12px; padding: 8px 10px;
+    border-radius: 12px; padding: 8px 10px; min-width: 0;
   }
   summary {
-    cursor: pointer; font-weight: 700; font-size: 0.83rem; color: var(--blue);
-    user-select: none; padding: 3px 0;
+    cursor: pointer; font-weight: 700; font-size: 0.82rem; color: var(--blue);
+    user-select: none; padding: 3px 0; line-height: 1.35;
   }
   .btn {
     width: 100%; padding: 13px; border: none; border-radius: 12px;
     background: linear-gradient(135deg, var(--accent), var(--blue));
-    color: #042f2e; font-size: 1rem; font-weight: 800; cursor: pointer; margin-top: 12px;
+    color: #042f2e; font-size: 1rem; font-weight: 800; cursor: pointer;
+    margin-top: 12px; touch-action: manipulation;
   }
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .cancel-btn {
     width: 100%; padding: 11px; border: 1px solid var(--danger); border-radius: 10px;
     background: rgba(239,68,68,0.18); color: #fecaca; font-weight: 800;
-    cursor: pointer; margin-top: 8px; font-size: 0.9rem;
+    cursor: pointer; margin-top: 8px; font-size: 0.9rem; touch-action: manipulation;
   }
   .prog-wrap {
     margin-top: 12px; background: var(--card-2); border: 1px solid var(--border);
-    border-radius: 12px; padding: 12px; display: none;
+    border-radius: 12px; padding: 12px; display: none; min-width: 0;
   }
-  .prog-sub { font-size: 0.77rem; color: var(--blue); margin-top: 4px; line-height: 1.5; }
+  .prog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 0.84rem; }
+  .prog-head span { min-width: 0; overflow-wrap: anywhere; }
+  .prog-head b { flex-shrink: 0; white-space: nowrap; }
+  .prog-sub { font-size: 0.77rem; color: var(--blue); margin-top: 4px; line-height: 1.5; overflow-wrap: anywhere; }
   .bar-bg { height: 11px; background: #1e293b; border-radius: 999px; overflow: hidden; margin: 8px 0; }
-  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--blue)); transition: width 0.25s; }
-  .status { display: none; margin-top: 12px; padding: 12px; border-radius: 12px; font-size: 0.86rem; line-height: 1.6; }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--blue)); transition: width 0.2s; }
+  .status {
+    display: none; margin-top: 12px; padding: 12px; border-radius: 12px;
+    font-size: 0.85rem; line-height: 1.6; min-width: 0; overflow-wrap: anywhere; word-break: break-word;
+  }
   .status.ok { display: block; background: rgba(34,197,94,0.12); border: 1px solid var(--ok); color: #dcfce7; }
   .status.err { display: block; background: rgba(239,68,68,0.12); border: 1px solid var(--danger); color: #fecaca; }
   .warn-box {
-    margin-top: 8px; padding: 8px; border-radius: 8px; font-size: 0.78rem;
+    margin-top: 8px; padding: 9px 10px; border-radius: 8px; font-size: 0.78rem; line-height: 1.5;
     background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.45); color: #fde68a;
+    overflow-wrap: anywhere; word-break: break-word;
   }
-  .action-btns { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 10px; }
-  .dl-btn {
-    display: block; text-align: center; text-decoration: none;
-    padding: 12px; border-radius: 10px; background: var(--ok); color: #052e16; font-weight: 800;
-    border: none; cursor: pointer; font-size: 0.9rem;
+  .action-btns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 10px; }
+  .dl-btn, .save-btn, .new-task-btn {
+    display: block; width: 100%; max-width: 100%; text-align: center; text-decoration: none;
+    padding: 12px 10px; border-radius: 10px; font-weight: 800; cursor: pointer;
+    font-size: 0.88rem; line-height: 1.4; overflow-wrap: anywhere; word-break: break-word;
+    touch-action: manipulation;
   }
-  .save-btn {
-    display: block; width: 100%; text-align: center;
-    padding: 11px; border-radius: 10px; background: rgba(56,189,248,0.18);
-    border: 1px solid var(--blue); color: #e0f2fe; font-weight: 800;
-    cursor: pointer; font-size: 0.86rem;
-  }
+  .dl-btn { background: var(--ok); color: #052e16; border: none; }
+  .save-btn { background: rgba(56,189,248,0.18); border: 1px solid var(--blue); color: #e0f2fe; }
+  .new-task-btn { background: rgba(20,184,166,0.18); border: 1px solid var(--accent); color: #ccfbf1; }
   .hidden { display: none !important; }
   .merge-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 5px;
     padding: 6px 8px; margin-top: 5px; border-radius: 8px;
-    background: var(--card-2); border: 1px solid var(--border); font-size: 0.79rem;
+    background: var(--card-2); border: 1px solid var(--border); font-size: 0.78rem; min-width: 0;
   }
-  .merge-item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--blue); }
-  .report-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+  .merge-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--blue); }
+  .report-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+  @media (max-width: 390px) { .report-grid { grid-template-columns: minmax(0, 1fr); } }
   .rbox {
-    background: rgba(0,0,0,0.28); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;
-    font-size: 0.79rem;
+    background: rgba(0,0,0,0.28); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 9px; font-size: 0.78rem; min-width: 0; overflow-wrap: anywhere;
   }
-  .rbox b { color: var(--gold); display: block; font-size: 0.72rem; }
-  .est-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.78rem; }
-  .est-table td, .est-table th { border: 1px solid var(--border); padding: 4px 6px; text-align: center; }
+  .rbox b { color: var(--gold); display: block; font-size: 0.71rem; margin-bottom: 1px; }
+  .est-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.77rem; table-layout: fixed; }
+  .est-table td, .est-table th { border: 1px solid var(--border); padding: 4px 6px; text-align: center; overflow-wrap: anywhere; }
+  .hist-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
   .hist-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 7px 9px; border-radius: 9px; background: var(--card-2);
-    border: 1px solid var(--border); margin-top: 6px; font-size: 0.79rem;
+    padding: 8px 9px; border-radius: 10px; background: var(--card-2);
+    border: 1px solid var(--border); margin-top: 7px; font-size: 0.79rem; min-width: 0;
   }
+  .hist-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .hist-meta { min-width: 0; flex: 1; }
+  .hist-name { color: #e2e8f0; font-weight: 600; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; }
+  .hist-sub { font-size: 0.71rem; color: var(--muted); margin-top: 2px; }
+  .hist-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .speed-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
   .speed-chips button {
     padding: 5px 9px; border-radius: 8px; border: 1px solid var(--border);
     background: var(--card-2); color: var(--text); font-size: 0.76rem; cursor: pointer;
+    touch-action: manipulation;
   }
   .speed-chips button.active { background: var(--accent); color: #042f2e; border-color: var(--accent); font-weight: 700; }
-  .hint { font-size: 0.76rem; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+  .hint { font-size: 0.76rem; color: var(--muted); margin-top: 5px; line-height: 1.48; overflow-wrap: anywhere; }
+  .toast {
+    position: fixed; left: 12px; right: 12px; bottom: 14px;
+    max-width: 560px; margin: 0 auto; z-index: 9999;
+    padding: 11px 14px; border-radius: 12px; text-align: center;
+    background: #0f172a; border: 1px solid var(--accent); color: #f8fafc;
+    font-size: 0.84rem; font-weight: 700; box-shadow: 0 12px 28px rgba(0,0,0,0.55);
+    display: none; overflow-wrap: anywhere;
+  }
+  .toast.show { display: block; }
+  .toast.err { border-color: var(--danger); color: #fecaca; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>🏭 مصنع الصوتيات Pro v6.1</h1>
-    <p>أوفلاين 100% على موبايلك — محصّن، شامل 10 أدوات، ومرن بالكامل للملفات الطويلة</p>
+    <h1>🏭 مصنع الصوتيات Pro v6.2</h1>
+    <p>أوفلاين 100% على موبايلك — محصّن، شامل 10 أدوات + فحص وفصول، ومريح تماماً</p>
     <div class="top-bar">
       <span class="pill" id="engineBadge">جاري الفحص...</span>
       <span class="pill pill-info" id="diskBadge">💾 ...</span>
+      <button class="pill pill-new" id="topNewTaskBtn" type="button">🆕 مهمة جديدة</button>
       <button class="pill pill-btn" id="cleanupBtn" type="button">🧹 تنظيف المؤقت</button>
     </div>
   </header>
 
-  <div class="card">
+  <div class="card" id="sourceCard">
     <div class="src-switch">
-      <div class="src-btn active" id="srcUploadBtn">📂 اختيار من المتصفح</div>
-      <div class="src-btn" id="srcLocalBtn">⚡ مباشر من الجهاز (موصى به للملفات الكبيرة)</div>
+      <button type="button" class="src-btn active" id="srcUploadBtn">📂 اختيار من المتصفح</button>
+      <button type="button" class="src-btn" id="srcLocalBtn">⚡ مباشر من الجهاز (موصى به)</button>
     </div>
 
     <div id="uploadPickerWrap">
@@ -2240,16 +2433,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input type="file" id="fileInput" accept="audio/*,video/*,.opus,.ogg,.oga,.amr,.m4a,.m4b,.mp3,.wav,.flac,.aac,.ac3,.wma,.mkv,.mp4,.webm,.mov,.3gp" />
         <div style="font-size:1.7rem;">📂</div>
         <div style="font-weight:700;" id="dropTitle">اضغط أو اسحب أي ملف صوتي أو فيديو هنا</div>
-        <div style="font-size:0.75rem;color:#94a3b8;margin-top:3px;">MP3 • OPUS • M4A • M4B • OGG • FLAC • WAV • AAC • AMR • MP4 • MKV • WEBM</div>
+        <div style="font-size:0.74rem;color:#94a3b8;margin-top:3px;">MP3 • OPUS • M4A • M4B • OGG • FLAC • WAV • AAC • AMR • MP4 • MKV</div>
       </label>
-      <div id="largeFileBanner" class="warn-box hidden" style="margin-top:10px;"></div>
+      <div id="largeFileBanner" class="warn-box hidden"></div>
     </div>
 
     <div id="localPickerWrap" class="hidden">
-      <label>ابحث أو اختر مباشرة من التنزيلات / تليجرام / واتساب / التسجيلات (بدون رفع عبر المتصفح):</label>
+      <label for="localSearch">ابحث أو اختر مباشرة من التنزيلات / تليجرام / واتساب / التسجيلات (0 ثانية نقل!):</label>
       <input type="search" id="localSearch" placeholder="🔍 اكتب جزءاً من اسم الملف أو المجلد..." style="margin-bottom:6px;" />
       <select id="localFileSelect"><option value="">جاري تحميل القائمة...</option></select>
-      <div class="row" style="margin-top:6px;">
+      <div class="flex-row" style="margin-top:6px;">
         <button type="button" class="mini-btn" id="refreshLocalBtn" style="margin-top:0;">🔄 تحديث القائمة</button>
         <button type="button" class="mini-btn hidden" id="addLocalMergeBtn" style="margin-top:0;">➕ إضافة لقائمة الدمج</button>
       </div>
@@ -2261,43 +2454,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <audio id="audioPlayer" controls class="hidden"></audio>
   </div>
 
-  <div class="card">
+  <div class="card" id="toolsCard">
     <div class="tabs">
-      <div class="tab active" data-action="compress">📉 ضغط الحجم</div>
-      <div class="tab" data-action="convert">🔄 تحويل الصيغة</div>
-      <div class="tab" data-action="trim">✂️ قص وتقطيع</div>
-      <div class="tab" data-action="split">🧩 تقسيم ZIP</div>
-      <div class="tab" data-action="extract">🎬 صوت فيديو</div>
-      <div class="tab" data-action="clean">✨ تنقية صوت</div>
-      <div class="tab" data-action="silence">🔇 حذف الصمت</div>
-      <div class="tab" data-action="speed">⚡ السرعة</div>
-      <div class="tab" data-action="effects">🎛️ تأثيرات</div>
-      <div class="tab" data-action="merge">🔗 دمج ملفات</div>
+      <button type="button" class="tab active" data-action="compress">📉 ضغط الحجم</button>
+      <button type="button" class="tab" data-action="convert">🔄 تحويل الصيغة</button>
+      <button type="button" class="tab" data-action="trim">✂️ قص وتقطيع</button>
+      <button type="button" class="tab" data-action="split">🧩 تقسيم ZIP</button>
+      <button type="button" class="tab" data-action="extract">🎬 صوت فيديو</button>
+      <button type="button" class="tab" data-action="clean">✨ تنقية صوت</button>
+      <button type="button" class="tab" data-action="silence">🔇 حذف الصمت</button>
+      <button type="button" class="tab" data-action="speed">⚡ السرعة</button>
+      <button type="button" class="tab" data-action="effects">🎛️ تأثيرات</button>
+      <button type="button" class="tab" data-action="merge">🔗 دمج ملفات</button>
     </div>
-    <div style="margin-top:-6px;margin-bottom:10px;">
-      <button type="button" class="mini-btn" id="infoQuickBtn">📊 فحص وتحليل الملف (المعلومات + مستوى الصوت dB + فترات الصمت + تقدير الأحجام)</button>
-    </div>
+    <button type="button" class="info-bar-btn" id="infoQuickBtn">📊 فحص وتحليل الملف (المعلومات + شدة الصوت dB + الفصول + فترات الصمت)</button>
 
     <!-- ضغط -->
     <div id="sec_compress">
       <label>اختر طريقة أو قالب الضغط:</label>
       <div class="ratio-grid">
-        <div class="ratio-btn active" data-mode="ratio_50">النصف (50%)<span class="ratio-sub" id="est50">تقليص للنصف</span></div>
-        <div class="ratio-btn" data-mode="ratio_25">الربع (25%)<span class="ratio-sub" id="est25">تقليص للربع</span></div>
-        <div class="ratio-btn" data-mode="ratio_10">العُشر (10%)<span class="ratio-sub" id="est10">أقصى ضغط</span></div>
+        <button type="button" class="ratio-btn active" data-mode="ratio_50">النصف (50%)<span class="ratio-sub" id="est50">تقليص للنصف</span></button>
+        <button type="button" class="ratio-btn" data-mode="ratio_25">الربع (25%)<span class="ratio-sub" id="est25">تقليص للربع</span></button>
+        <button type="button" class="ratio-btn" data-mode="ratio_10">العُشر (10%)<span class="ratio-sub" id="est10">أقصى ضغط</span></button>
       </div>
       <div class="ratio-grid-4">
-        <div class="preset-chip" data-mode="preset_lecture">🎙️ محاضرة</div>
-        <div class="preset-chip" data-mode="preset_quran">📖 تجويد</div>
-        <div class="preset-chip" data-mode="preset_whatsapp">💬 واتساب 15MB</div>
-        <div class="preset-chip" data-mode="preset_telegram">✈️ تيليجرام 48MB</div>
+        <button type="button" class="preset-chip" data-mode="preset_lecture">🎙️ محاضرة</button>
+        <button type="button" class="preset-chip" data-mode="preset_quran">📖 تجويد</button>
+        <button type="button" class="preset-chip" data-mode="preset_whatsapp">💬 واتساب 15MB</button>
+        <button type="button" class="preset-chip" data-mode="preset_telegram">✈️ تيليجرام 48MB</button>
       </div>
       <div class="row" style="margin-top:6px;">
-        <div class="ratio-btn" data-mode="target_mb">🎯 حجم محدد (MB)</div>
-        <div class="ratio-btn" data-mode="manual">🎛️ جودة يدوية (kbps)</div>
+        <button type="button" class="ratio-btn" data-mode="target_mb">🎯 حجم محدد (MB)</button>
+        <button type="button" class="ratio-btn" data-mode="manual">🎛️ جودة يدوية (kbps)</button>
       </div>
       <div id="targetMbWrap" class="hidden">
-        <label>الحجم المستهدف (بالميجابايت)</label>
+        <label for="targetMb">الحجم المستهدف (بالميجابايت)</label>
         <input type="number" id="targetMb" value="15" min="0.2" max="2000" step="0.5" />
       </div>
       <div class="hint" id="compressHint"></div>
@@ -2311,36 +2502,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- استخراج من فيديو -->
     <div id="sec_extract" class="hidden">
       <div id="audioTrackWrap" class="hidden">
-        <label>مسار الصوت داخل الفيديو (للفيديوهات متعددة اللغات):</label>
+        <label for="audioTrackSelect">مسار الصوت داخل الفيديو (للفيديوهات متعددة اللغات):</label>
         <select id="audioTrackSelect"><option value="0">المسار الافتراضي (#1)</option></select>
       </div>
       <label class="check">
         <input type="checkbox" id="fastExtractCheck" checked />
         <span>سحب الصوت الفوري بدون إعادة ترميز (في ثوانٍ وبأعلى جودة أصلية)</span>
       </label>
-      <div class="hint">ملاحظة: لو اخترت فلتر تنقية أو تعديل صوت أو بيانات تعريف (Metadata)، يتم التحويل تلقائياً للصيغة المختارة.</div>
+      <div class="hint">لو اخترت فلتر تنقية أو تعديل صوت أو بيانات تعريف (Metadata)، يتم التحويل تلقائياً للصيغة المختارة.</div>
     </div>
 
     <!-- قص -->
     <div id="sec_trim" class="hidden">
-      <label>وضع القص:</label>
+      <label for="trimMode">وضع القص:</label>
       <select id="trimMode">
         <option value="keep_range" selected>الاحتفاظ بالجزء المحدد فقط (من ← إلى)</option>
         <option value="remove_range">حذف الجزء المحدد من المنتصف ودمج الباقي</option>
       </select>
       <div class="row">
         <div>
-          <label>من الوقت (البداية)</label>
-          <input type="text" id="startTime" value="00:00:00" placeholder="00:01:30 أو 01:30.5" />
+          <label for="startTime">من الوقت (البداية)</label>
+          <input type="text" id="startTime" value="00:00:00" placeholder="00:01:30" />
           <button type="button" class="mini-btn" id="grabStart">📍 التقط وقت المشغّل</button>
         </div>
         <div>
-          <label>إلى الوقت (النهاية)</label>
-          <input type="text" id="endTime" value="" placeholder="00:10:00 (فارغ=للنهاية)" />
+          <label for="endTime">إلى الوقت (النهاية)</label>
+          <input type="text" id="endTime" value="" placeholder="فارغ = للنهاية" />
           <button type="button" class="mini-btn" id="grabEnd">📍 التقط وقت المشغّل</button>
         </div>
       </div>
-      <label>تدرّج ناعم على أطراف القص Fade (ثانية) <span class="range-val" id="trimFadeVal">0 ث</span></label>
+      <button type="button" class="mini-btn" id="ringtonePresetBtn">🔔 تجهيز كنغمة رنين (30 ثانية من البداية + Fade ناعم)</button>
+      <div class="lbl-row">
+        <label for="trimFade">تدرّج ناعم على أطراف القص Fade</label>
+        <span class="range-val" id="trimFadeVal">0 ث</span>
+      </div>
       <input type="range" id="trimFade" min="0" max="5" step="0.5" value="0" />
       <label class="check" id="fastCopyWrap">
         <input type="checkbox" id="fastCopyCheck" checked />
@@ -2350,29 +2545,38 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- تقسيم -->
     <div id="sec_split" class="hidden">
-      <div class="row">
+      <div class="row stack-xs">
         <div>
-          <label>طريقة التقسيم</label>
+          <label for="splitBy">طريقة التقسيم</label>
           <select id="splitBy">
             <option value="minutes" selected>حسب المدة (بالدقائق)</option>
             <option value="parts">حسب عدد الأجزاء المتساوية</option>
             <option value="size_mb">حسب أقصى حجم لكل جزء (MB)</option>
+            <option value="chapters">حسب الفصول / العلامات الزمنية</option>
           </select>
         </div>
         <div id="splitMinsWrap">
-          <label>مدة كل جزء (دقائق)</label>
+          <label for="chunkMins">مدة كل جزء (دقائق)</label>
           <input type="number" id="chunkMins" value="15" min="0.5" max="240" step="0.5" />
         </div>
         <div id="splitPartsWrap" class="hidden">
-          <label>عدد الأجزاء (2 إلى 100)</label>
+          <label for="numParts">عدد الأجزاء (2–100)</label>
           <input type="number" id="numParts" value="4" min="2" max="100" />
         </div>
         <div id="splitSizeWrap" class="hidden">
-          <label>أقصى حجم للجزء (MB)</label>
+          <label for="partMb">أقصى حجم للجزء (MB)</label>
           <input type="number" id="partMb" value="16" min="1" max="500" step="1" />
         </div>
       </div>
-      <label>تداخل بين الأجزاء Overlap (ثوانٍ — يمنع قطع الكلمة!) <span class="range-val" id="overlapVal">0 ث</span></label>
+      <div id="splitChaptersWrap" class="hidden">
+        <label for="chaptersText">اكتب بداية كل فصل واسمه (سطر لكل فصل):</label>
+        <textarea id="chaptersText" placeholder="00:00:00 المقدمة&#10;00:12:30 الباب الأول&#10;00:45:10 الأسئلة"></textarea>
+        <div class="hint">يُقطّع الملف ويُسمّي كل جزء باسم الفصل داخل ملف ZIP واحد.</div>
+      </div>
+      <div class="lbl-row">
+        <label for="splitOverlap">تداخل بين الأجزاء Overlap (يمنع قطع الكلمة)</label>
+        <span class="range-val" id="overlapVal">0 ث</span>
+      </div>
       <input type="range" id="splitOverlap" min="0" max="15" step="1" value="0" />
       <label class="check">
         <input type="checkbox" id="fastSplitCheck" checked />
@@ -2384,21 +2588,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="sec_silence" class="hidden">
       <div class="row">
         <div>
-          <label>أقل مدة صمت تُحذف (ثانية)</label>
+          <label for="minSilence">أقل مدة صمت تُحذف (ث)</label>
           <input type="number" id="minSilence" value="1.5" min="0.2" max="15" step="0.1" />
         </div>
         <div>
-          <label>تنفّس طبيعي يُترك (ثانية)</label>
+          <label for="stopSilence">تنفّس طبيعي يُترك (ث)</label>
           <input type="number" id="stopSilence" value="0.2" min="0" max="1.5" step="0.05" />
         </div>
       </div>
-      <div class="row">
+      <div class="row stack-xs">
         <div>
-          <label>حساسية الصمت <span class="range-val" id="silDbVal">-35 dB</span></label>
+          <div class="lbl-row">
+            <label for="silenceDb">حساسية الصمت</label>
+            <span class="range-val" id="silDbVal">-35 dB</span>
+          </div>
           <input type="range" id="silenceDb" min="-60" max="-15" step="1" value="-35" />
         </div>
         <div>
-          <label>طريقة الكشف</label>
+          <label for="silenceDetect">طريقة الكشف</label>
           <select id="silenceDetect">
             <option value="rms" selected>RMS (الأدق للكلام)</option>
             <option value="peak">Peak (للصوت الهادئ)</option>
@@ -2412,13 +2619,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </label>
       <label class="check">
         <input type="checkbox" id="autoSilenceThresh" checked />
-        <span>ضبط ذكي تلقائي للحساسية إذا كان التسجيل هادئاً جداً (يحمي من حذف الكلام)</span>
+        <span>ضبط ذكي تلقائي للحساسية (يفحص 3 عينات قبل البدء لتوفير الوقت وحماية الكلام)</span>
       </label>
     </div>
 
     <!-- السرعة -->
     <div id="sec_speed" class="hidden">
-      <label>سرعة الصوت (بدون تغيير النبرة) <span class="range-val" id="speedRangeVal">1.25x</span></label>
+      <div class="lbl-row">
+        <label for="speedRange">سرعة الصوت (بدون تغيير النبرة)</label>
+        <span class="range-val" id="speedRangeVal">1.25x</span>
+      </div>
       <input type="range" id="speedRange" min="0.5" max="4.0" step="0.05" value="1.25" />
       <div class="speed-chips" id="speedChips">
         <button type="button" data-spd="0.5">0.5x</button>
@@ -2439,13 +2649,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- تأثيرات -->
     <div id="sec_effects" class="hidden">
-      <div class="row">
+      <div class="row stack-xs">
         <div>
-          <label>تغيير النبرة Pitch (نصف نغمة) <span class="range-val" id="pitchVal">0</span></label>
+          <div class="lbl-row">
+            <label for="pitchSemi">تغيير النبرة Pitch</label>
+            <span class="range-val" id="pitchVal">0</span>
+          </div>
           <input type="range" id="pitchSemi" min="-12" max="12" step="1" value="0" />
         </div>
         <div>
-          <label>الصدى (Echo / Reverb)</label>
+          <label for="echoMode">الصدى (Echo / Reverb)</label>
           <select id="echoMode">
             <option value="none" selected>بدون صدى</option>
             <option value="light">صدى خفيف</option>
@@ -2456,25 +2669,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="row">
         <div>
-          <label>Bass (تضخيم القرار) <span class="range-val" id="bassVal">0 dB</span></label>
+          <div class="lbl-row"><label for="bassDb">Bass (قرار)</label><span class="range-val" id="bassVal">0 dB</span></div>
           <input type="range" id="bassDb" min="-12" max="12" step="1" value="0" />
         </div>
         <div>
-          <label>Treble (حدة/وضوح) <span class="range-val" id="trebleVal">0 dB</span></label>
+          <div class="lbl-row"><label for="trebleDb">Treble (وضوح)</label><span class="range-val" id="trebleVal">0 dB</span></div>
           <input type="range" id="trebleDb" min="-12" max="12" step="1" value="0" />
         </div>
       </div>
       <div class="row">
         <div>
-          <label>Fade In (بداية) <span class="range-val" id="fadeInVal">0 ث</span></label>
+          <div class="lbl-row"><label for="fadeInSec">Fade In (بداية)</label><span class="range-val" id="fadeInVal">0 ث</span></div>
           <input type="range" id="fadeInSec" min="0" max="15" step="0.5" value="0" />
         </div>
         <div>
-          <label>Fade Out (نهاية) <span class="range-val" id="fadeOutVal">0 ث</span></label>
+          <div class="lbl-row"><label for="fadeOutSec">Fade Out (نهاية)</label><span class="range-val" id="fadeOutVal">0 ث</span></div>
           <input type="range" id="fadeOutSec" min="0" max="15" step="0.5" value="0" />
         </div>
       </div>
-      <label>التحكم في القنوات (Pan / Channel):</label>
+      <label for="panMode">التحكم في القنوات (Pan / Channel):</label>
       <select id="panMode">
         <option value="none" selected>طبيعي (بدون تغيير)</option>
         <option value="left_only">أخذ القناة اليسرى فقط (Left → Mono)</option>
@@ -2487,11 +2700,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="sec_merge" class="hidden">
       <div class="row">
         <div>
-          <label>فاصل صمت بين الملفات <span class="range-val" id="mergeGapVal">0 ث</span></label>
+          <div class="lbl-row"><label for="mergeGap">فاصل صمت</label><span class="range-val" id="mergeGapVal">0 ث</span></div>
           <input type="range" id="mergeGap" min="0" max="10" step="0.5" value="0" />
         </div>
         <div>
-          <label>دمج ناعم Crossfade <span class="range-val" id="mergeCfVal">0 ث</span></label>
+          <div class="lbl-row"><label for="mergeCrossfade">Crossfade ناعم</label><span class="range-val" id="mergeCfVal">0 ث</span></div>
           <input type="range" id="mergeCrossfade" min="0" max="5" step="0.5" value="0" />
         </div>
       </div>
@@ -2499,7 +2712,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input type="checkbox" id="fastMergeCheck" />
         <span>دمج فوري بدون إعادة ترميز (أسرع 40 مرة لو كل الملفات بنفس الصيغة والتردد)</span>
       </label>
-      <div class="hint">يمكنك إضافة الملفات من المتصفح أو مباشرة من الجهاز (تبويب مباشر من الجهاز → زر ➕ إضافة لقائمة الدمج) ثم ترتيبها بأزرار ▲/▼.</div>
+      <div class="hint">يمكنك إضافة الملفات من المتصفح أو مباشرة من الجهاز (تبويب مباشر من الجهاز → ➕ إضافة لقائمة الدمج) وترتيبها بأزرار ▲/▼.</div>
     </div>
 
     <!-- معلومات الفحص -->
@@ -2508,26 +2721,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input type="checkbox" id="analyzeSilenceCheck" checked />
         <span>تحليل وحساب فترات الصمت أيضاً (يُضاف للتقرير)</span>
       </label>
-      <div class="hint">يعرض تقريراً فنياً كاملاً مع متوسط الشدة (Mean dB)، أعلى قمة (Peak dB)، عدد ومدة الصمت، وتقدير حجم الملف لكل الجودات.</div>
+      <div class="hint">يعرض تقريراً فنياً كاملاً مع متوسط الشدة (Mean dB)، أعلى قمة (Peak dB)، الفصول المدمجة، وتقدير حجم الملف لكل الجودات.</div>
     </div>
 
     <!-- إعدادات الصوت والصيغة الأساسية -->
     <div id="codecSection">
-      <div class="row" style="margin-top:8px;">
+      <div class="flex-row" style="margin-top:8px;">
         <div>
-          <label>صيغة الإخراج</label>
+          <label for="outFormat">صيغة الإخراج</label>
           <select id="outFormat">
             <option value="mp3" selected>MP3 (الأكثر انتشاراً)</option>
             <option value="opus">OPUS (أصغر حجم للتليجرام)</option>
             <option value="m4a">M4A / AAC (ممتاز للموبايل)</option>
             <option value="ogg">OGG Vorbis (جودة/حجم ممتاز)</option>
-            <option value="aac">AAC خام (يفضّل M4A للتقديم/التأخير)</option>
+            <option value="aac">AAC خام (يفضّل M4A للتقديم)</option>
             <option value="flac">FLAC (بدون فقدان جودة)</option>
             <option value="wav">WAV (خام PCM)</option>
           </select>
         </div>
         <div id="bitrateWrap">
-          <label>الجودة / معدل البت</label>
+          <label for="bitrate">الجودة / معدل البت</label>
           <select id="bitrate">
             <option value="16k">16 kbps (صوت فقط صغير جداً)</option>
             <option value="24k">24 kbps</option>
@@ -2543,9 +2756,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="row">
+      <div class="row stack-xs">
         <div>
-          <label>فلتر التنقية والموازنة</label>
+          <label for="cleanPreset">فلتر التنقية والموازنة</label>
           <select id="cleanPreset">
             <option value="none" selected>بدون تنقية (الأسرع)</option>
             <option value="tajwid_safe">تنقية لطيفة (آمنة للتجويد والكلام)</option>
@@ -2554,23 +2767,36 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <option value="podcast_studio">بودكاست وإذاعة (Compressor+EQ)</option>
             <option value="voice_clarity">إبراز وتوضيح صوت المتحدث</option>
             <option value="normalize_only">موازنة شدة الصوت فقط (dynaudnorm)</option>
-            <option value="loudnorm_broadcast">معيار البث العالمي (-16 LUFS)</option>
+            <option value="loudnorm_broadcast">معيار البث العالمي (LUFS)</option>
             <option value="dehum_50hz">إزالة طنين الكهرباء (50Hz)</option>
             <option value="dehum_60hz">إزالة طنين الكهرباء (60Hz)</option>
             <option value="bandpass_phone">عزل ترددات الكلام فقط (مكالمات)</option>
           </select>
         </div>
         <div>
-          <label>رفع / خفض الصوت <span class="range-val" id="volDbVal">0 dB</span></label>
+          <div class="lbl-row"><label for="volumeDb">رفع / خفض الصوت</label><span class="range-val" id="volDbVal">0 dB</span></div>
           <input type="range" id="volumeDb" min="-18" max="18" step="1" value="0" />
         </div>
       </div>
 
+      <div id="loudnormTargetWrap" class="hidden">
+        <label for="loudnormTarget">مستوى معيار البث المطلوب (LUFS):</label>
+        <select id="loudnormTarget">
+          <option value="-14">-14 LUFS (مرتفع — مناسب لليوتيوب)</option>
+          <option value="-16" selected>-16 LUFS (متوازن — بودكاست وموبايل)</option>
+          <option value="-19">-19 LUFS (هادئ — كتب صوتية وتلاوة)</option>
+          <option value="-23">-23 LUFS (معيار إذاعي/تلفزيوني)</option>
+        </select>
+      </div>
+
       <details>
-        <summary>⚙️ إعدادات متقدمة كاملة (القنوات، التردد، VBR، العزل الدقيق، Metadata، الأنوية)</summary>
-        <div class="row" style="margin-top:6px;">
+        <summary>⚙️ إعدادات متقدمة كاملة (اسم الملف، القنوات، التردد، الصيغة، العزل، Metadata)</summary>
+        <label for="customName">اسم مخصص للملف الناتج (اختياري — بدون امتداد)</label>
+        <input type="text" id="customName" placeholder="اتركه فارغاً لاستخدام الاسم الأصلي" maxlength="70" />
+
+        <div class="row stack-xs">
           <div>
-            <label>نظام القنوات</label>
+            <label for="channelMode">نظام القنوات</label>
             <select id="channelMode">
               <option value="auto" selected>ذكي تلقائي (Mono عند الضغط العالي)</option>
               <option value="mono">أحادي دائماً (Mono — نصف الحجم)</option>
@@ -2579,7 +2805,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </select>
           </div>
           <div>
-            <label>تردد العينات (Sample Rate)</label>
+            <label for="sampleRate">تردد العينات (Sample Rate)</label>
             <select id="sampleRate">
               <option value="0" selected>تلقائي ذكي</option>
               <option value="8000">8 kHz (هاتف)</option>
@@ -2593,16 +2819,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="row">
+        <div id="mp3OptsWrap" class="row">
           <div>
-            <label>وضع ترميز MP3</label>
+            <label for="mp3Mode">وضع ترميز MP3</label>
             <select id="mp3Mode">
               <option value="cbr" selected>CBR (معدل بت ثابت)</option>
               <option value="vbr">VBR (جودة متغيرة ذكية)</option>
             </select>
           </div>
           <div id="vbrQWrap" class="hidden">
-            <label>جودة VBR (0=الأعلى، 9=الأصغر)</label>
+            <label for="mp3VbrQ">جودة VBR (0 الأعلى، 9 الأصغر)</label>
             <select id="mp3VbrQ">
               <option value="0">0 (أعلى جودة)</option>
               <option value="2">2 (ممتاز)</option>
@@ -2612,41 +2838,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="9">9 (الأصغر)</option>
             </select>
           </div>
-          <div>
-            <label>وضع OPUS</label>
-            <select id="opusApp">
-              <option value="voip" selected>VOIP (كلام ومحاضرات)</option>
-              <option value="audio">Audio (تجويد/أناشيد/عام)</option>
-              <option value="lowdelay">Low Delay (زمن منخفض)</option>
-            </select>
-          </div>
         </div>
 
-        <div class="row">
-          <div>
-            <label>عمق WAV</label>
-            <select id="wavDepth">
-              <option value="s16le" selected>16-bit PCM (قياسي)</option>
-              <option value="s24le">24-bit PCM (احترافي)</option>
-            </select>
-          </div>
-          <div>
-            <label>مستوى ضغط FLAC (0–8)</label>
-            <input type="number" id="flacLevel" value="5" min="0" max="8" />
-          </div>
+        <div id="opusOptsWrap" class="hidden">
+          <label for="opusApp">وضع OPUS</label>
+          <select id="opusApp">
+            <option value="voip" selected>VOIP (كلام ومحاضرات)</option>
+            <option value="audio">Audio (تجويد/أناشيد/عام)</option>
+            <option value="lowdelay">Low Delay (زمن منخفض)</option>
+          </select>
         </div>
 
-        <div class="row">
+        <div id="wavOptsWrap" class="hidden">
+          <label for="wavDepth">عمق WAV</label>
+          <select id="wavDepth">
+            <option value="s16le" selected>16-bit PCM (قياسي)</option>
+            <option value="s24le">24-bit PCM (احترافي)</option>
+          </select>
+        </div>
+
+        <div id="flacOptsWrap" class="hidden">
+          <label for="flacLevel">مستوى ضغط FLAC (0–8)</label>
+          <input type="number" id="flacLevel" value="5" min="0" max="8" />
+        </div>
+
+        <div class="row stack-xs">
           <div>
-            <label>عزل ضوضاء إضافي (nr) <span class="range-val" id="nrVal">0</span></label>
+            <div class="lbl-row"><label for="denoiseNr">عزل ضوضاء إضافي (nr)</label><span class="range-val" id="nrVal">0</span></div>
             <input type="range" id="denoiseNr" min="0" max="35" step="1" value="0" />
           </div>
           <div>
-            <label>عدد أنوية المعالج (Termux)</label>
+            <label for="threadsSel">عدد أنوية المعالج (Termux)</label>
             <select id="threadsSel">
               <option value="0" selected>تلقائي (أقصى سرعة)</option>
-              <option value="2">نواتان (توازن وحرارة أقل)</option>
-              <option value="1">نواة واحدة (توفير البطارية)</option>
+              <option value="2">نواتان (حرارة أقل)</option>
+              <option value="1">نواة واحدة (توفير بطارية)</option>
               <option value="4">4 أنوية</option>
             </select>
           </div>
@@ -2654,37 +2880,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <div class="row">
           <div>
-            <label>قطع الترددات المنخفضة Highpass (Hz)</label>
-            <input type="number" id="highpassHz" value="0" min="0" max="1000" step="10" placeholder="0 = معطّل (مثلاً 80)" />
+            <label for="highpassHz">Highpass (Hz)</label>
+            <input type="number" id="highpassHz" value="0" min="0" max="1000" step="10" />
           </div>
           <div>
-            <label>قطع الترددات العالية Lowpass (Hz)</label>
-            <input type="number" id="lowpassHz" value="0" min="0" max="20000" step="500" placeholder="0 = معطّل (مثلاً 12000)" />
+            <label for="lowpassHz">Lowpass (Hz)</label>
+            <input type="number" id="lowpassHz" value="0" min="0" max="20000" step="500" />
           </div>
         </div>
 
         <label class="check"><input type="checkbox" id="normToggle" /><span>تفعيل موازنة الشدة الديناميكية (dynaudnorm)</span></label>
+        <label class="check"><input type="checkbox" id="noiseGateCheck" /><span>بوابة صمت (Noise Gate) لكتم الوشّ الخفيف بين الجمل</span></label>
+        <label class="check"><input type="checkbox" id="deesserCheck" /><span>تلطيف حدة حروف الصفير (De-Esser خفيف)</span></label>
         <label class="check"><input type="checkbox" id="autoLimiterCheck" checked /><span>حماية تلقائية ضد تشوّه الصوت (Limiter) عند رفع الصوت</span></label>
         <label class="check"><input type="checkbox" id="fastModeCheck" checked /><span>وضع السرعة القصوى Turbo (أسرع للمحاضرات الطويلة)</span></label>
 
         <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:6px;">
           <label class="check"><input type="checkbox" id="stripMetaCheck" /><span>حذف بيانات الملف القديمة (Strip Metadata)</span></label>
           <div class="row">
-            <div><label>العنوان (Title)</label><input type="text" id="metaTitle" placeholder="اختياري" /></div>
-            <div><label>المتحدث / القارئ (Artist)</label><input type="text" id="metaArtist" placeholder="اختياري" /></div>
+            <div><label for="metaTitle">العنوان (Title)</label><input type="text" id="metaTitle" placeholder="اختياري" /></div>
+            <div><label for="metaArtist">المتحدث / القارئ</label><input type="text" id="metaArtist" placeholder="اختياري" /></div>
           </div>
           <div class="row">
-            <div><label>الألبوم / السلسلة</label><input type="text" id="metaAlbum" placeholder="اختياري" /></div>
-            <div><label>السنة</label><input type="text" id="metaYear" placeholder="2026" maxlength="4" /></div>
+            <div><label for="metaAlbum">الألبوم / السلسلة</label><input type="text" id="metaAlbum" placeholder="اختياري" /></div>
+            <div><label for="metaYear">السنة</label><input type="text" id="metaYear" placeholder="2026" maxlength="4" /></div>
           </div>
         </div>
+        <button type="button" class="mini-btn" id="resetSettingsBtn" style="margin-top:10px;">↺ إعادة ضبط الإعدادات الافتراضية</button>
       </details>
     </div>
 
     <button class="btn" id="runBtn" type="button">🚀 ابدأ المعالجة الآن</button>
 
     <div class="prog-wrap" id="progWrap">
-      <div style="display:flex;justify-content:space-between;font-size:0.84rem;gap:8px;">
+      <div class="prog-head">
         <span id="progMsg">جاري البدء...</span>
         <b id="progPct">0%</b>
       </div>
@@ -2697,13 +2926,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card hidden" id="historyCard">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div class="hist-head">
       <b style="font-size:0.88rem;">🕘 المهام الأخيرة في هذه الجلسة</b>
-      <button type="button" class="mini-btn-inline" id="refreshHistBtn">تحديث</button>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="mini-btn-inline" id="refreshHistBtn">🔄 تحديث</button>
+        <button type="button" class="mini-btn-inline mini-btn-danger" id="clearHistBtn">🗑️ مسح الكل</button>
+      </div>
     </div>
+    <audio id="histPreviewPlayer" controls class="hidden" style="margin-bottom:6px;"></audio>
     <div id="historyList"></div>
   </div>
 </div>
+
+<div class="toast" id="toastBox"></div>
 
 <script>
   const AF_TOKEN = document.querySelector('meta[name="af-token"]')?.content || "";
@@ -2713,6 +2948,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let localFilesCache = [];
   let filteredLocalFiles = [];
   let currentAction = "compress";
+  let lastToolAction = "compress";
   let compressMode = "ratio_50";
   let currentDurationSec = 0;
   let exportFolderLabel = "Download/Audio_Factory_Out";
@@ -2723,6 +2959,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let pollTimer = null;
   let pollErrors = 0;
   let playerUrl = null;
+  let toastTimer = null;
 
   const fileInput = document.getElementById("fileInput");
   const dropzone = document.getElementById("dropzone");
@@ -2732,6 +2969,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const player = document.getElementById("audioPlayer");
   const localSelect = document.getElementById("localFileSelect");
   const localSearch = document.getElementById("localSearch");
+  const largeFileBanner = document.getElementById("largeFileBanner");
+  const statusBox = document.getElementById("statusBox");
+  const histPlayer = document.getElementById("histPreviewPlayer");
+
+  function showToast(msg, isErr = false) {
+    const el = document.getElementById("toastBox");
+    el.textContent = msg;
+    el.className = "toast show" + (isErr ? " err" : "");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, 3400);
+  }
 
   function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {}, { "X-AF-Token": AF_TOKEN });
@@ -2744,10 +2992,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }[c]));
   }
   function fmtSize(bytes) {
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
-    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    const b = Number(bytes) || 0;
+    if (b < 1024) return b + " B";
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+    if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + " MB";
+    return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
   }
   function fmtSec(s) {
     const t = Math.max(0, Math.floor(s || 0));
@@ -2759,6 +3008,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   function updateEstimates(bytes) {
+    if (!bytes || bytes <= 0) {
+      document.getElementById("est50").textContent = "تقليص للنصف";
+      document.getElementById("est25").textContent = "تقليص للربع";
+      document.getElementById("est10").textContent = "أقصى ضغط";
+      return;
+    }
     document.getElementById("est50").textContent = `≈ ${fmtSize(bytes * 0.5)}`;
     document.getElementById("est25").textContent = `≈ ${fmtSize(bytes * 0.25)}`;
     document.getElementById("est10").textContent = `≈ ${fmtSize(bytes * 0.1)}`;
@@ -2777,7 +3032,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   apiFetch("/api/health").then(r => r.json()).then(d => {
     document.getElementById("engineBadge").textContent =
-      d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.0"} جاهز` : "⚠️ FFmpeg غير مثبت";
+      d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.2"} جاهز` : "⚠️ FFmpeg غير مثبت";
     if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
     if (d.export_dir) exportFolderLabel = d.export_dir;
     if (d.encoders) {
@@ -2804,6 +3059,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (info.sample_rate > 0) badges.push(`〰️ ${(info.sample_rate / 1000).toFixed(1)} kHz`);
     if (info.channels > 0) badges.push(info.channels === 1 ? "Mono" : `Stereo (${info.channels}ch)`);
     if (info.has_video) badges.push("🎬 فيديو");
+    if (info.chapters && info.chapters.length) badges.push(`📑 ${info.chapters.length} فصل`);
     probeBadges.innerHTML = badges.map(b => `<span class="pbadge">${escHtml(b)}</span>`).join("");
 
     const trackWrap = document.getElementById("audioTrackWrap");
@@ -2871,6 +3127,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     localSelect.innerHTML = `<option value="">جاري فحص ملفات الجهاز...</option>`;
     try {
       const r = await apiFetch("/api/local-files");
+      if (r.status === 403) {
+        localSelect.innerHTML = `<option value="">⚠️ أُعيد تشغيل السيرفر — حدّث الصفحة</option>`;
+        showToast("أُعيد تشغيل السيرفر — اضغط تحديث الصفحة (Reload)", true);
+        return;
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
       const d = await r.json();
       localFilesCache = d.files || [];
       renderLocalOptions();
@@ -2884,40 +3146,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   document.getElementById("addLocalMergeBtn").addEventListener("click", () => {
     const idx = localSelect.value;
-    if (idx === "" || !filteredLocalFiles[idx]) return;
-    const f = filteredLocalFiles[idx];
-    localMergeItems.push(Object.assign({}, f));
+    if (idx === "" || !filteredLocalFiles[idx]) {
+      showToast("اختر ملفاً من القائمة أولاً لإضافته للدمج.", true);
+      return;
+    }
+    localMergeItems.push(Object.assign({}, filteredLocalFiles[idx]));
     renderMergeQueue();
+    showToast("تمت إضافة الملف إلى قائمة الدمج.");
   });
 
-  document.getElementById("srcUploadBtn").addEventListener("click", () => {
-    sourceMode = "upload";
-    document.getElementById("srcUploadBtn").classList.add("active");
-    document.getElementById("srcLocalBtn").classList.remove("active");
-    document.getElementById("uploadPickerWrap").classList.remove("hidden");
-    document.getElementById("localPickerWrap").classList.add("hidden");
+  function setSourceMode(mode) {
+    sourceMode = mode;
+    document.getElementById("srcUploadBtn").classList.toggle("active", mode === "upload");
+    document.getElementById("srcLocalBtn").classList.toggle("active", mode === "local");
+    document.getElementById("uploadPickerWrap").classList.toggle("hidden", mode !== "upload");
+    document.getElementById("localPickerWrap").classList.toggle("hidden", mode !== "local");
+    if (mode === "local") loadLocalFiles();
+    else largeFileBanner.classList.add("hidden");
     updateVisibility();
     renderMergeQueue();
-  });
-
-  document.getElementById("srcLocalBtn").addEventListener("click", () => {
-    sourceMode = "local";
-    document.getElementById("srcLocalBtn").classList.add("active");
-    document.getElementById("srcUploadBtn").classList.remove("active");
-    document.getElementById("localPickerWrap").classList.remove("hidden");
-    document.getElementById("uploadPickerWrap").classList.add("hidden");
-    loadLocalFiles();
-    updateVisibility();
-    renderMergeQueue();
-  });
+  }
+  document.getElementById("srcUploadBtn").addEventListener("click", () => setSourceMode("upload"));
+  document.getElementById("srcLocalBtn").addEventListener("click", () => setSourceMode("local"));
 
   localSelect.addEventListener("change", async () => {
     const idx = localSelect.value;
-    if (idx === "" || !filteredLocalFiles[idx]) return;
+    if (idx === "" || !filteredLocalFiles[idx]) {
+      if (currentAction !== "merge") {
+        fileMeta.textContent = "";
+        probeBadges.innerHTML = "";
+        currentDurationSec = 0;
+        updateEstimates(0);
+        updateSpeedEstimate();
+        document.getElementById("audioTrackWrap").classList.add("hidden");
+      }
+      return;
+    }
     const f = filteredLocalFiles[idx];
     if (currentAction !== "merge") {
       fileMeta.textContent = `⚡ ملف مباشر (بدون رفع): ${f.name} — الحجم: ${f.size}`;
       updateEstimates(f.bytes);
+      releaseAudioPreview();
       player.classList.add("hidden");
       try {
         const r = await apiFetch("/api/probe", {
@@ -2936,10 +3205,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const r = await apiFetch("/api/cleanup", { method: "POST" });
       const d = await r.json();
       if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
-      alert(`تم تنظيف ${d.removed} ملفات مؤقتة وتحرير المساحة.`);
+      showToast(`✅ تم تنظيف ${d.removed} ملفات مؤقتة وتحرير المساحة.`);
       loadHistory();
     } catch (_) {
-      alert("تعذر تنظيف المؤقت.");
+      showToast("تعذر تنظيف المؤقت.", true);
     }
   });
 
@@ -2956,47 +3225,57 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function checkLargeFileLocalMatch(f) {
-    const banner = document.getElementById("largeFileBanner");
-    if (!banner) return;
-    banner.classList.add("hidden");
-    banner.innerHTML = "";
+    largeFileBanner.classList.add("hidden");
+    largeFileBanner.innerHTML = "";
     if (!f || f.size < 25 * 1024 * 1024) return;
-    banner.classList.remove("hidden");
-    banner.innerHTML =
-      `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))})!</b> لتفادي بطء أو تجمّد الرفع عبر المتصفح، جاري البحث عنه مباشرة على الجهاز...`;
+    largeFileBanner.classList.remove("hidden");
+    largeFileBanner.innerHTML =
+      `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))})!</b> جاري البحث عنه مباشرة على الجهاز لتجنب الرفع...`;
     try {
       if (!localFilesCache.length) {
         const r = await apiFetch("/api/local-files");
-        const d = await r.json();
-        localFilesCache = d.files || [];
+        if (r.ok) {
+          const d = await r.json();
+          localFilesCache = d.files || [];
+        }
       }
       const match = localFilesCache.find(x => x.name === f.name && x.bytes === f.size)
         || localFilesCache.find(x => x.bytes === f.size && x.name.toLowerCase().endsWith(f.name.slice(-4).toLowerCase()));
       if (match) {
-        banner.innerHTML =
-          `⚡ <b>ممتاز! الملف موجود مباشرة على جهازك</b> (${escHtml(match.folder)}/${escHtml(match.name)}).<br>` +
-          `بدل نقل ${escHtml(fmtSize(f.size))} عبر المتصفح، استخدمه فوراً في 0 ثانية!` +
+        largeFileBanner.innerHTML =
+          `⚡ <b>الملف موجود مباشرة على جهازك!</b> (${escHtml(match.folder)}/${escHtml(match.name)})<br>` +
+          `استخدمه فوراً في 0 ثانية بدل نقل ${escHtml(fmtSize(f.size))}.` +
           `<button type="button" class="mini-btn" id="useMatchedLocalBtn" style="margin-top:8px;background:#0f766e;color:#fff;border-color:#14b8a6;">⚡ تحوّل للاستخدام المباشر فوراً (بدون رفع!)</button>`;
-        document.getElementById("useMatchedLocalBtn").addEventListener("click", () => {
+        document.getElementById("useMatchedLocalBtn").addEventListener("click", async () => {
           localSearch.value = match.name;
-          document.getElementById("srcLocalBtn").click();
-          setTimeout(() => {
-            renderLocalOptions();
-            const idx = filteredLocalFiles.findIndex(x => x.path === match.path);
-            if (idx >= 0) {
-              localSelect.value = String(idx);
+          sourceMode = "local";
+          document.getElementById("srcLocalBtn").classList.add("active");
+          document.getElementById("srcUploadBtn").classList.remove("active");
+          document.getElementById("localPickerWrap").classList.remove("hidden");
+          document.getElementById("uploadPickerWrap").classList.add("hidden");
+          largeFileBanner.classList.add("hidden");
+          renderLocalOptions();
+          const idx = filteredLocalFiles.findIndex(x => x.path === match.path);
+          if (idx >= 0) {
+            localSelect.value = String(idx);
+            localSelect.dispatchEvent(new Event("change"));
+          } else {
+            await loadLocalFiles();
+            const idx2 = filteredLocalFiles.findIndex(x => x.path === match.path);
+            if (idx2 >= 0) {
+              localSelect.value = String(idx2);
               localSelect.dispatchEvent(new Event("change"));
             }
-          }, 150);
-          banner.classList.add("hidden");
+          }
+          updateVisibility();
         });
       } else {
-        banner.innerHTML =
-          `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> الأسرع والأضمن على Termux أن يكون الملف داخل مجلد <code>Download</code> أو <code>Recordings</code> وتختاره من تبويب <b>⚡ مباشر من الجهاز</b> (0 ثانية نقل!). إن لم يكن موجوداً، سيُرفع بشرائح ذكية 8MB مع إعادة محاولة تلقائية.`;
+        largeFileBanner.innerHTML =
+          `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> الأسرع اختياره من تبويب <b>⚡ مباشر من الجهاز</b> (0 ثانية نقل!). إن لم يكن موجوداً هناك، سيُرفع تلقائياً بشرائح ذكية 8MB مع إعادة محاولة.`;
       }
     } catch (_) {
-      banner.innerHTML =
-        `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> يُفضّل استخدام تبويب <b>⚡ مباشر من الجهاز</b> لتفادي بطء الرفع عبر المتصفح.`;
+      largeFileBanner.innerHTML =
+        `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> يُفضّل استخدام تبويب <b>⚡ مباشر من الجهاز</b>.`;
     }
   }
 
@@ -3016,7 +3295,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       mergeListWrap.classList.add("hidden");
       updateEstimates(f.size);
       releaseAudioPreview();
-      // لا نحمّل الملفات الضخمة (> 60MB) في مشغّل المتصفح حتى لا يتنافس مع الرفع على أندرويد!
       if (f.size <= 60 * 1024 * 1024) {
         playerUrl = URL.createObjectURL(f);
         player.src = playerUrl;
@@ -3055,61 +3333,55 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("endTime").value = fmtSec(player.currentTime || 0);
   });
 
+  document.getElementById("ringtonePresetBtn").addEventListener("click", () => {
+    document.getElementById("trimMode").value = "keep_range";
+    document.getElementById("fastCopyWrap").classList.remove("hidden");
+    const stSec = Math.floor(player.currentTime || 0);
+    document.getElementById("startTime").value = fmtSec(stSec);
+    document.getElementById("endTime").value = fmtSec(stSec + 30);
+    document.getElementById("trimFade").value = "1.5";
+    document.getElementById("trimFadeVal").textContent = "1.5 ث";
+    document.getElementById("fastCopyCheck").checked = false;
+    document.getElementById("outFormat").value = "m4a";
+    document.getElementById("bitrate").value = "128k";
+    updateVisibility();
+    showToast("🔔 تم ضبط إعدادات نغمة الرنين (30ث + Fade + M4A).");
+  });
+
   document.getElementById("splitBy").addEventListener("change", e => {
     const v = e.target.value;
     document.getElementById("splitMinsWrap").classList.toggle("hidden", v !== "minutes");
     document.getElementById("splitPartsWrap").classList.toggle("hidden", v !== "parts");
     document.getElementById("splitSizeWrap").classList.toggle("hidden", v !== "size_mb");
+    document.getElementById("splitChaptersWrap").classList.toggle("hidden", v !== "chapters");
   });
 
   document.getElementById("trimMode").addEventListener("change", e => {
     document.getElementById("fastCopyWrap").classList.toggle("hidden", e.target.value === "remove_range");
   });
-
+  document.getElementById("cleanPreset").addEventListener("change", updateVisibility);
   document.getElementById("mp3Mode").addEventListener("change", e => {
     document.getElementById("vbrQWrap").classList.toggle("hidden", e.target.value !== "vbr");
   });
 
-  document.getElementById("trimFade").addEventListener("input", e => {
-    document.getElementById("trimFadeVal").textContent = `${e.target.value} ث`;
-  });
-  document.getElementById("splitOverlap").addEventListener("input", e => {
-    document.getElementById("overlapVal").textContent = `${e.target.value} ث`;
-  });
-  document.getElementById("silenceDb").addEventListener("input", e => {
-    document.getElementById("silDbVal").textContent = `${e.target.value} dB`;
-  });
-  document.getElementById("volumeDb").addEventListener("input", e => {
-    const v = parseInt(e.target.value, 10);
-    document.getElementById("volDbVal").textContent = (v > 0 ? `+${v}` : `${v}`) + " dB";
-  });
-  document.getElementById("denoiseNr").addEventListener("input", e => {
-    document.getElementById("nrVal").textContent = e.target.value;
-  });
-  document.getElementById("pitchSemi").addEventListener("input", e => {
-    const v = parseInt(e.target.value, 10);
-    document.getElementById("pitchVal").textContent = v > 0 ? `+${v}` : `${v}`;
-  });
-  document.getElementById("bassDb").addEventListener("input", e => {
-    const v = parseInt(e.target.value, 10);
-    document.getElementById("bassVal").textContent = (v > 0 ? `+${v}` : `${v}`) + " dB";
-  });
-  document.getElementById("trebleDb").addEventListener("input", e => {
-    const v = parseInt(e.target.value, 10);
-    document.getElementById("trebleVal").textContent = (v > 0 ? `+${v}` : `${v}`) + " dB";
-  });
-  document.getElementById("fadeInSec").addEventListener("input", e => {
-    document.getElementById("fadeInVal").textContent = `${e.target.value} ث`;
-  });
-  document.getElementById("fadeOutSec").addEventListener("input", e => {
-    document.getElementById("fadeOutVal").textContent = `${e.target.value} ث`;
-  });
-  document.getElementById("mergeGap").addEventListener("input", e => {
-    document.getElementById("mergeGapVal").textContent = `${e.target.value} ث`;
-  });
-  document.getElementById("mergeCrossfade").addEventListener("input", e => {
-    document.getElementById("mergeCfVal").textContent = `${e.target.value} ث`;
-  });
+  const bindRange = (id, outId, fmt) => {
+    const el = document.getElementById(id);
+    const out = document.getElementById(outId);
+    if (el && out) el.addEventListener("input", () => { out.textContent = fmt(el.value); });
+  };
+  bindRange("trimFade", "trimFadeVal", v => `${v} ث`);
+  bindRange("splitOverlap", "overlapVal", v => `${v} ث`);
+  bindRange("silenceDb", "silDbVal", v => `${v} dB`);
+  bindRange("volumeDb", "volDbVal", v => { const n = parseInt(v, 10); return (n > 0 ? `+${n}` : `${n}`) + " dB"; });
+  bindRange("denoiseNr", "nrVal", v => `${v}`);
+  bindRange("pitchSemi", "pitchVal", v => { const n = parseInt(v, 10); return n > 0 ? `+${n}` : `${n}`; });
+  bindRange("bassDb", "bassVal", v => { const n = parseInt(v, 10); return (n > 0 ? `+${n}` : `${n}`) + " dB"; });
+  bindRange("trebleDb", "trebleVal", v => { const n = parseInt(v, 10); return (n > 0 ? `+${n}` : `${n}`) + " dB"; });
+  bindRange("fadeInSec", "fadeInVal", v => `${v} ث`);
+  bindRange("fadeOutSec", "fadeOutVal", v => `${v} ث`);
+  bindRange("mergeGap", "mergeGapVal", v => `${v} ث`);
+  bindRange("mergeCrossfade", "mergeCfVal", v => `${v} ث`);
+
   document.getElementById("speedRange").addEventListener("input", () => {
     document.querySelectorAll("#speedChips button").forEach(b => b.classList.remove("active"));
     updateSpeedEstimate();
@@ -3135,6 +3407,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     fileInput.multiple = isMerge;
     document.getElementById("addLocalMergeBtn").classList.toggle("hidden", !(isMerge && sourceMode === "local"));
     document.getElementById("codecSection").classList.toggle("hidden", isInfo);
+    document.getElementById("infoQuickBtn").classList.toggle("active", isInfo);
     document.getElementById("dropTitle").textContent = isMerge
       ? "اضغط أو اسحب ملفات لإضافتها لقائمة الدمج"
       : currentAction === "extract"
@@ -3146,6 +3419,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const hideBitrate = isLossless || (currentAction === "compress" && compressMode !== "manual");
     document.getElementById("bitrateWrap").classList.toggle("hidden", hideBitrate);
     document.getElementById("targetMbWrap").classList.toggle("hidden", !(currentAction === "compress" && compressMode === "target_mb"));
+
+    // إظهار خيارات الكودك الخاصة بالصيغة المختارة فقط (صفر فراغات في الشبكة!)
+    document.getElementById("mp3OptsWrap").classList.toggle("hidden", fmt !== "mp3");
+    document.getElementById("opusOptsWrap").classList.toggle("hidden", fmt !== "opus");
+    document.getElementById("wavOptsWrap").classList.toggle("hidden", fmt !== "wav");
+    document.getElementById("flacOptsWrap").classList.toggle("hidden", fmt !== "flac");
+    document.getElementById("loudnormTargetWrap").classList.toggle("hidden", document.getElementById("cleanPreset").value !== "loudnorm_broadcast");
+
     if (currentAction === "clean" && document.getElementById("cleanPreset").value === "none") {
       document.getElementById("cleanPreset").value = "tajwid_safe";
     }
@@ -3155,23 +3436,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
       preset_whatsapp: "يحسب معدل البت تلقائياً ليصبح الملف ≈ 15MB مناسباً للواتساب.",
       preset_telegram: "يحسب معدل البت تلقائياً ليصبح الملف ≈ 48MB مناسباً للتيليجرام.",
     };
-    document.getElementById("compressHint").textContent = hintMap[compressMode] || "";
+    let cHint = hintMap[compressMode] || "";
+    if (currentAction === "compress" && isLossless) {
+      cHint = "⚠️ صيغة WAV/FLAC بدون فقدان جودة ولا تتأثر بنسبة الضغط؛ اختر MP3 أو OPUS أو M4A للتصغير.";
+    }
+    document.getElementById("compressHint").textContent = cHint;
     renderMergeQueue();
   }
 
+  function selectTab(action) {
+    currentAction = action;
+    if (action !== "info") lastToolAction = action;
+    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.action === action));
+    updateVisibility();
+  }
+
   document.querySelectorAll(".tab").forEach(tab => {
-    tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
-      tab.classList.add("active");
-      currentAction = tab.dataset.action;
-      updateVisibility();
-    });
+    tab.addEventListener("click", () => selectTab(tab.dataset.action));
   });
 
+  function hasSelectedInputForCurrentMode() {
+    if (sourceMode === "local") {
+      const idx = localSelect.value;
+      return idx !== "" && !!filteredLocalFiles[idx];
+    }
+    return selectedFiles.length > 0;
+  }
+
   document.getElementById("infoQuickBtn").addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
-    currentAction = "info";
-    updateVisibility();
+    if (!hasSelectedInputForCurrentMode()) {
+      showToast("اختر ملفاً صوتياً أو فيديو أولاً للفحص.", true);
+      return;
+    }
+    selectTab("info");
     startJob();
   });
 
@@ -3183,6 +3480,81 @@ HTML_PAGE = r"""<!DOCTYPE html>
       updateVisibility();
     });
   });
+
+  document.getElementById("resetSettingsBtn").addEventListener("click", () => {
+    document.getElementById("outFormat").value = "mp3";
+    document.getElementById("bitrate").value = "48k";
+    document.getElementById("cleanPreset").value = "none";
+    document.getElementById("volumeDb").value = "0";
+    document.getElementById("volDbVal").textContent = "0 dB";
+    document.getElementById("channelMode").value = "auto";
+    document.getElementById("sampleRate").value = "0";
+    document.getElementById("mp3Mode").value = "cbr";
+    document.getElementById("vbrQWrap").classList.add("hidden");
+    document.getElementById("denoiseNr").value = "0";
+    document.getElementById("nrVal").textContent = "0";
+    document.getElementById("highpassHz").value = "0";
+    document.getElementById("lowpassHz").value = "0";
+    document.getElementById("threadsSel").value = "0";
+    document.getElementById("normToggle").checked = false;
+    document.getElementById("noiseGateCheck").checked = false;
+    document.getElementById("deesserCheck").checked = false;
+    document.getElementById("autoLimiterCheck").checked = true;
+    document.getElementById("fastModeCheck").checked = true;
+    document.getElementById("stripMetaCheck").checked = false;
+    document.getElementById("metaTitle").value = "";
+    document.getElementById("metaArtist").value = "";
+    document.getElementById("metaAlbum").value = "";
+    document.getElementById("metaYear").value = "";
+    document.getElementById("customName").value = "";
+    updateVisibility();
+    showToast("↺ تم إعادة ضبط الإعدادات للوضع الافتراضي.");
+  });
+
+  function startNewTask() {
+    if (activeJobId || activeUploadId || activeXhr) {
+      showToast("توجد عملية جارية حالياً — اضغط إلغاء العملية أولاً.", true);
+      return;
+    }
+    resetRunningUi("");
+    selectedFiles = [];
+    localMergeItems = [];
+    currentDurationSec = 0;
+    fileInput.value = "";
+    localSearch.value = "";
+    localSelect.value = "";
+    if (localFilesCache.length) renderLocalOptions();
+    fileMeta.textContent = "";
+    probeBadges.innerHTML = "";
+    largeFileBanner.classList.add("hidden");
+    largeFileBanner.innerHTML = "";
+    mergeListWrap.classList.add("hidden");
+    mergeListWrap.innerHTML = "";
+    releaseAudioPreview();
+    player.classList.add("hidden");
+    histPlayer.pause();
+    histPlayer.classList.add("hidden");
+    document.getElementById("audioTrackWrap").classList.add("hidden");
+    document.getElementById("startTime").value = "00:00:00";
+    document.getElementById("endTime").value = "";
+    document.getElementById("trimMode").value = "keep_range";
+    document.getElementById("fastCopyWrap").classList.remove("hidden");
+    document.getElementById("trimFade").value = "0";
+    document.getElementById("trimFadeVal").textContent = "0 ث";
+    document.getElementById("splitOverlap").value = "0";
+    document.getElementById("overlapVal").textContent = "0 ث";
+    document.getElementById("customName").value = "";
+    document.getElementById("chaptersText").value = "";
+    statusBox.className = "status";
+    statusBox.innerHTML = "";
+    updateEstimates(0);
+    updateSpeedEstimate();
+    if (currentAction === "info") selectTab(lastToolAction || "compress");
+    else updateVisibility();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    showToast("🆕 جاهز لمهمة جديدة!");
+  }
+  document.getElementById("topNewTaskBtn").addEventListener("click", startNewTask);
 
   updateVisibility();
 
@@ -3197,9 +3569,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("progWrap").style.display = "none";
     document.getElementById("progLive").textContent = "";
     if (errMsg) {
-      const box = document.getElementById("statusBox");
-      box.className = "status err";
-      box.textContent = errMsg;
+      statusBox.className = "status err";
+      statusBox.innerHTML =
+        `<div>${escHtml(errMsg)}</div>` +
+        `<div class="action-btns"><button type="button" class="new-task-btn" id="errNewTaskBtn">🆕 مهمة جديدة</button></div>`;
+      const nb = document.getElementById("errNewTaskBtn");
+      if (nb) nb.addEventListener("click", startNewTask);
     }
   }
 
@@ -3271,7 +3646,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function uploadFileChunked(file, cfg, labelPrefix) {
-    const SLICE_SIZE = 8 * 1024 * 1024; // 8 MB per chunk (مقاوم لتجمّد Chrome على أندرويد!)
+    const SLICE_SIZE = 8 * 1024 * 1024;
     uploadCancelled = false;
     const initRes = await apiFetch("/api/jobs/upload-init", {
       method: "POST",
@@ -3299,10 +3674,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             await uploadBlobOnce(
               `/api/jobs/${jobId}/chunk`,
               slice,
-              {
-                "X-Offset": String(confirmed),
-                "Content-Type": "application/octet-stream",
-              },
+              { "X-Offset": String(confirmed), "Content-Type": "application/octet-stream" },
               35000,
               e => {
                 if (e.lengthComputable) {
@@ -3361,15 +3733,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || "تعذر الحفظ المباشر.");
       btnEl.textContent = `✅ تم الحفظ في: ${d.saved_path}`;
+      showToast("✅ تم حفظ الملف بنجاح على الجهاز!");
     } catch (e) {
       btnEl.disabled = false;
       btnEl.textContent = "❌ " + e.message;
+      showToast(e.message, true);
     }
   }
 
   function renderJobResult(d) {
-    const box = document.getElementById("statusBox");
-    box.className = "status ok";
+    statusBox.className = "status ok";
     const safeName = escHtml(d.filename);
     const warningsHtml = (d.warnings && d.warnings.length)
       ? `<div class="warn-box">⚠️ ${d.warnings.map(escHtml).join("<br>⚠️ ")}</div>`
@@ -3380,7 +3753,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const estRows = Object.entries(rep.size_estimates || {}).map(
         ([k, v]) => `<tr><td>${escHtml(k)}</td><td>${escHtml(v)}</td></tr>`
       ).join("");
-      box.innerHTML =
+      const chBtn = (rep.chapters && rep.chapters.length)
+        ? `<button type="button" class="mini-btn" id="copyChaptersBtn">📑 نسخ الفصول المدمجة (${rep.chapters.length}) إلى أداة التقسيم</button>`
+        : "";
+      const silBtn = (rep.suggested_silence_db !== undefined && rep.suggested_silence_db !== null)
+        ? `<button type="button" class="mini-btn" id="applySilBtn">🔇 تطبيق الحساسية المقترحة لحذف الصمت (${escHtml(rep.suggested_silence_db)} dB)</button>`
+        : "";
+      statusBox.innerHTML =
         `📊 <b>تقرير التحليل الكامل (${d.elapsed_sec}ث)</b>` +
         `<div class="report-grid">` +
         `<div class="rbox"><b>المدة</b>${escHtml(rep.duration_hms)}</div>` +
@@ -3391,54 +3770,123 @@ HTML_PAGE = r"""<!DOCTYPE html>
         `<div class="rbox"><b>فترات الصمت</b>${escHtml(rep.silence_count)} فترة • ${escHtml(rep.silence_total_hms)} (${escHtml(rep.silence_pct)}%)</div>` +
         `</div>` +
         (estRows ? `<table class="est-table"><tr><th>الجودة</th><th>الحجم المتوقع</th></tr>${estRows}</table>` : "") +
-        warningsHtml +
+        silBtn + chBtn + warningsHtml +
         `<div class="action-btns">` +
-        `<a class="dl-btn" href="${escHtml(d.download_url)}" download="${safeName}">⬇️ تحميل التقرير النصي (${safeName})</a>` +
+        `<a class="dl-btn" id="resultDlLink" href="${escHtml(d.download_url)}" download="${safeName}">⬇️ تحميل التقرير النصي (${safeName})</a>` +
         `<button type="button" class="save-btn" id="saveLocalNowBtn">📁 حفظ التقرير في ${escHtml(exportFolderLabel)}</button>` +
+        `<button type="button" class="new-task-btn" id="resultNewTaskBtn">🆕 مهمة جديدة</button>` +
         `</div>`;
+      const sBtn = document.getElementById("applySilBtn");
+      if (sBtn) sBtn.addEventListener("click", () => {
+        document.getElementById("silenceDb").value = String(rep.suggested_silence_db);
+        document.getElementById("silDbVal").textContent = `${rep.suggested_silence_db} dB`;
+        selectTab("silence");
+        showToast(`✅ تم ضبط حساسية الصمت على ${rep.suggested_silence_db} dB`);
+      });
+      const cBtn = document.getElementById("copyChaptersBtn");
+      if (cBtn) cBtn.addEventListener("click", () => {
+        document.getElementById("chaptersText").value = rep.chapters.map(c => `${c.start_hms} ${c.title}`).join("\n");
+        document.getElementById("splitBy").value = "chapters";
+        document.getElementById("splitBy").dispatchEvent(new Event("change"));
+        selectTab("split");
+        showToast(`📑 تم نسخ ${rep.chapters.length} فصل إلى أداة التقسيم!`);
+      });
     } else {
       let diffText = "";
       if (d.saved_pct > 0) diffText = ` (توفير <b>${d.saved_pct}%</b> من الحجم!)`;
       else if (d.saved_pct < 0) diffText = ` (زيادة <b>${Math.abs(d.saved_pct)}%</b> في الحجم)`;
       const previewHtml = d.is_audio_playable
-        ? `<audio controls src="${escHtml(d.stream_url)}" style="margin-top:10px;"></audio>`
+        ? `<audio controls src="${escHtml(d.stream_url)}"></audio>`
         : "";
-      box.innerHTML =
+      statusBox.innerHTML =
         `✅ <b>تمت المعالجة بنجاح في ${d.elapsed_sec} ثانية!</b><br>` +
         `الحجم قبل: ${escHtml(d.orig_size)} ← بعد: <b>${escHtml(d.new_size)}</b>${diffText}` +
-        warningsHtml +
-        previewHtml +
+        warningsHtml + previewHtml +
         `<div class="action-btns">` +
-        `<a class="dl-btn" href="${escHtml(d.download_url)}" download="${safeName}">⬇️ تحميل عبر المتصفح (${safeName})</a>` +
+        `<a class="dl-btn" id="resultDlLink" href="${escHtml(d.download_url)}" download="${safeName}">⬇️ تحميل عبر المتصفح (${safeName})</a>` +
         `<button type="button" class="save-btn" id="saveLocalNowBtn">📁 حفظ فوري في ${escHtml(exportFolderLabel)}</button>` +
+        `<button type="button" class="new-task-btn" id="resultNewTaskBtn">🆕 مهمة جديدة</button>` +
         `</div>`;
     }
+    const dlEl = document.getElementById("resultDlLink");
+    if (dlEl) dlEl.addEventListener("click", () => showToast("⬇️ بدأ تحميل الملف — راجع إشعارات المتصفح."));
     const saveBtn = document.getElementById("saveLocalNowBtn");
     if (saveBtn) saveBtn.addEventListener("click", () => saveToDevice(d.job_id, saveBtn));
+    const newBtn = document.getElementById("resultNewTaskBtn");
+    if (newBtn) newBtn.addEventListener("click", startNewTask);
     loadHistory();
   }
 
   async function loadHistory() {
     try {
       const r = await apiFetch("/api/jobs");
+      if (!r.ok) return;
       const d = await r.json();
       const list = (d.jobs || []).filter(j => j.status === "done");
       const card = document.getElementById("historyCard");
       const el = document.getElementById("historyList");
-      if (!list.length) { card.classList.add("hidden"); return; }
+      if (!list.length) {
+        histPlayer.pause();
+        histPlayer.classList.add("hidden");
+        card.classList.add("hidden");
+        el.innerHTML = "";
+        return;
+      }
       card.classList.remove("hidden");
-      el.innerHTML = list.slice(0, 8).map(j => `
+      el.innerHTML = list.slice(0, 10).map(j => `
         <div class="hist-item">
-          <div style="overflow:hidden;flex:1;">
-            <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#e2e8f0;">${escHtml(j.filename)}</div>
-            <div style="font-size:0.71rem;color:#94a3b8;">${escHtml(j.action)} • ${escHtml(j.new_size)} • ${j.elapsed_sec}ث</div>
+          <div class="hist-top">
+            <div class="hist-meta">
+              <div class="hist-name">${escHtml(j.filename)}</div>
+              <div class="hist-sub">${escHtml(j.action)} • ${escHtml(j.new_size)} • ${j.elapsed_sec}ث</div>
+            </div>
+            <div class="hist-actions">
+              ${j.is_audio_playable ? `<button type="button" class="mini-btn-inline" data-hplay="${escHtml(j.stream_url)}" title="تشغيل">▶️</button>` : ""}
+              <button type="button" class="mini-btn-inline" data-hsave="${escHtml(j.job_id)}" title="حفظ على الجهاز">📁</button>
+              <a class="mini-btn-inline mini-btn-ok" href="${escHtml(j.download_url)}" download="${escHtml(j.filename)}" title="تحميل">⬇️</a>
+              <button type="button" class="mini-btn-inline mini-btn-danger" data-hdel="${escHtml(j.job_id)}" title="حذف">🗑️</button>
+            </div>
           </div>
-          <a class="mini-btn-inline" style="text-decoration:none;color:#22c55e;" href="${escHtml(j.download_url)}" download="${escHtml(j.filename)}">⬇️</a>
         </div>
       `).join("");
+      el.querySelectorAll("[data-hplay]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          histPlayer.src = btn.dataset.hplay;
+          histPlayer.classList.remove("hidden");
+          histPlayer.play().catch(() => {});
+        });
+      });
+      el.querySelectorAll("[data-hsave]").forEach(btn => {
+        btn.addEventListener("click", () => saveToDevice(btn.dataset.hsave, btn));
+      });
+      el.querySelectorAll("[data-hdel]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          try {
+            const dr = await apiFetch(`/api/jobs/${btn.dataset.hdel}/delete`, { method: "POST" });
+            const dd = await dr.json();
+            if (!dr.ok || !dd.ok) throw new Error(dd.error || "تعذر الحذف.");
+            if (dd.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${dd.free_disk}`;
+            showToast("🗑️ تم حذف الملف المؤقت من السجل.");
+            loadHistory();
+          } catch (e) {
+            showToast(e.message, true);
+          }
+        });
+      });
     } catch (_) {}
   }
   document.getElementById("refreshHistBtn").addEventListener("click", loadHistory);
+  document.getElementById("clearHistBtn").addEventListener("click", async () => {
+    try {
+      const r = await apiFetch("/api/cleanup", { method: "POST" });
+      const d = await r.json();
+      if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
+      showToast(`🧹 تم مسح السجل وتنظيف ${d.removed} عناصر.`);
+      loadHistory();
+    } catch (_) {
+      showToast("تعذر مسح السجل.", true);
+    }
+  });
   loadHistory();
 
   function startPolling(jobId) {
@@ -3453,6 +3901,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       try {
         const r = await apiFetch(`/api/jobs/${jobId}?t=${Date.now()}`);
         if (r.status === 404) { resetRunningUi(""); return; }
+        if (r.status === 403) { resetRunningUi("⚠️ انتهت الجلسة — أعد تحميل الصفحة (Reload)."); return; }
         const d = await r.json();
         pollErrors = 0;
         document.getElementById("progMsg").textContent = d.message || "جاري المعالجة...";
@@ -3486,6 +3935,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function collectCfg() {
     return {
       action: currentAction,
+      custom_name: document.getElementById("customName").value,
       compress_mode: compressMode,
       target_mb: document.getElementById("targetMb").value,
       format: document.getElementById("outFormat").value,
@@ -3500,10 +3950,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       threads: document.getElementById("threadsSel").value,
       fast_mode: document.getElementById("fastModeCheck").checked,
       clean_preset: document.getElementById("cleanPreset").value,
+      loudnorm_target: document.getElementById("loudnormTarget").value,
       denoise_nr: document.getElementById("denoiseNr").value,
       highpass_hz: document.getElementById("highpassHz").value,
       lowpass_hz: document.getElementById("lowpassHz").value,
       norm_toggle: document.getElementById("normToggle").checked,
+      noise_gate: document.getElementById("noiseGateCheck").checked,
+      deesser_warm: document.getElementById("deesserCheck").checked,
       auto_limiter: document.getElementById("autoLimiterCheck").checked,
       volume_db: document.getElementById("volumeDb").value,
       audio_track: document.getElementById("audioTrackSelect").value,
@@ -3517,6 +3970,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       chunk_minutes: document.getElementById("chunkMins").value,
       num_parts: document.getElementById("numParts").value,
       part_mb: document.getElementById("partMb").value,
+      chapters_text: document.getElementById("chaptersText").value,
       split_overlap: document.getElementById("splitOverlap").value,
       fast_split: document.getElementById("fastSplitCheck").checked,
       min_silence: document.getElementById("minSilence").value,
@@ -3546,7 +4000,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function startJob() {
-    const statusBox = document.getElementById("statusBox");
     const progWrap = document.getElementById("progWrap");
     const runBtn = document.getElementById("runBtn");
     statusBox.className = "status";
@@ -3556,8 +4009,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     if (sourceMode === "local") {
       if (currentAction === "merge") {
         if (localMergeItems.length < 2) {
-          statusBox.className = "status err";
-          statusBox.textContent = "أضف ملفين على الأقل لقائمة الدمج باستخدام زر ➕.";
+          resetRunningUi("أضف ملفين على الأقل لقائمة الدمج باستخدام زر ➕.");
           return;
         }
         runBtn.disabled = true;
@@ -3579,8 +4031,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       const idx = localSelect.value;
       if (idx === "" || !filteredLocalFiles[idx]) {
-        statusBox.className = "status err";
-        statusBox.textContent = "اختر ملفاً من القائمة المحلية أولاً.";
+        resetRunningUi("اختر ملفاً من القائمة المحلية أولاً.");
         return;
       }
       runBtn.disabled = true;
@@ -3602,13 +4053,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     if (!selectedFiles.length) {
-      statusBox.className = "status err";
-      statusBox.textContent = "اختر ملفاً صوتياً أو فيديو أولاً.";
+      resetRunningUi("اختر ملفاً صوتياً أو فيديو أولاً.");
       return;
     }
     if (currentAction === "merge" && selectedFiles.length < 2) {
-      statusBox.className = "status err";
-      statusBox.textContent = "للدمج يرجى اختيار ملفين صوتيين على الأقل.";
+      resetRunningUi("للدمج يرجى اختيار ملفين صوتيين على الأقل.");
       return;
     }
 
@@ -3642,11 +4091,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (!stData.ok) throw new Error(stData.error || "فشل بدء الدمج.");
       } else {
         releaseAudioPreview();
-        const data = await uploadFileChunked(
-          selectedFiles[0],
-          cfg,
-          "جاري نقل الملف للمحرك"
-        );
+        const data = await uploadFileChunked(selectedFiles[0], cfg, "جاري نقل الملف للمحرك");
         jobId = data.job_id;
       }
       startPolling(jobId);
@@ -4440,6 +4885,22 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "المهمة غير موجودة."}, status=404)
                 return
 
+            if sub == "delete":
+                with JOBS_LOCK:
+                    job = JOBS.get(job_id)
+                    if not job:
+                        self._send_json({"ok": False, "error": "المهمة غير موجودة."}, status=404)
+                        return
+                    if job.status in ("queued", "running"):
+                        self._send_json({"ok": False, "error": "لا يمكن حذف مهمة قيد التنفيذ — ألغِها أولاً."}, status=409)
+                        return
+                    JOBS.pop(job_id, None)
+                if job.job_dir.exists():
+                    shutil.rmtree(job.job_dir, ignore_errors=True)
+                free = get_free_disk_bytes()
+                self._send_json({"ok": True, "free_disk": format_size(free) if free > 0 else ""})
+                return
+
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
@@ -4476,7 +4937,12 @@ def try_takeover_default_port(host: str, port: int) -> None:
                     urllib.request.urlopen(req, timeout=1.5).read()
                 except Exception:
                     pass
-                time.sleep(0.5)
+                for _ in range(10):
+                    time.sleep(0.2)
+                    try:
+                        urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.3).read()
+                    except Exception:
+                        break
     except Exception:
         pass
 

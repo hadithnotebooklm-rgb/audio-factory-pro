@@ -1,8 +1,8 @@
-# 🏭 مصنع الصوتيات الاحترافي — Audio Factory Pro v6.1
+# 🏭 مصنع الصوتيات الاحترافي — Audio Factory Pro v6.2
 
 داش بورد ويب محلي أوفلاين 100% لـ **Termux (Android)** و Linux/Windows/macOS — بدون أي مكتبات `pip` خارجية (فقط Python 3 + FFmpeg).
 
-## التحديث والتشغيل الفوري على Termux
+## التحديث والتشغيل الفوري على Termux (عبر GitHub)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hadithnotebooklm-rgb/audio-factory-pro/main/Audio_Factory_Pro_v6.py -o /sdcard/Download/Audio_Factory_Pro_v6.py && \
@@ -10,13 +10,18 @@ cat << 'EOT' > $PREFIX/bin/af
 #!/data/data/com.termux/files/usr/bin/bash
 python3 /sdcard/Download/Audio_Factory_Pro_v6.py "$@"
 EOT
-chmod +x $PREFIX/bin/af && \
+cat << 'EOT' > $PREFIX/bin/af-update
+#!/data/data/com.termux/files/usr/bin/bash
+curl -fsSL https://raw.githubusercontent.com/hadithnotebooklm-rgb/audio-factory-pro/main/Audio_Factory_Pro_v6.py -o /sdcard/Download/Audio_Factory_Pro_v6.py && echo "✅ تم التحديث!" && grep '^APP_VERSION' /sdcard/Download/Audio_Factory_Pro_v6.py
+EOT
+chmod +x $PREFIX/bin/af $PREFIX/bin/af-update && \
 pkill -f Audio_Factory_Pro 2>/dev/null || true; af
 ```
 
-## أبرز المميزات في v6.1
-- **10 أدوات + محلّل شامل (`info`)**: ضغط، تحويل الصيغ، قص (احتفاظ أو حذف منتصف + Fade)، تقسيم ZIP، استخراج صوت فيديو متعدد المسارات، تنقية (11 قالب)، حذف الصمت المتقدم، سرعة (`0.5x–4.0x`)، تأثيرات (Pitch/Echo/EQ/Pan)، ودمج ذكي (يدعم الملفات المحلية مباشرة + فاصل صمت + Crossfade + دمج فوري Copy).
-- **رفع مجزّأ ذكي 8 MB** مع إعادة محاولة تلقائية 4 مرات + التحقق من اكتمال تغطية البايتات + شريط تحويل فوري لوضع **«⚡ مباشر من الجهاز»** للملفات الكبيرة (> 25 MB).
-- **فحص صوتي فوري (3 عينات × 10ث)** قبل حذف الصمت لتوفير الوقت على ملفات الـ 3–4 ساعات.
-- **إصلاح استهلاك الرام في `remove_range`**: انخفض من 3.2 GB إلى **~63 MB** على ملفات 3 ساعات.
-- **تحصين أمني كامل**: حماية CSRF (`X-AF-Token` + `Origin`/`Sec-Fetch-Site`)، منع Path Traversal وSymlink escapes، مخزن `stderr` محدود، وقفل تزامن ذرّي.
+## أبرز المميزات في v6.2
+- **إصلاح شامل للنوافذ والتخطيط**: منع تداخل النصوص (`lbl-row` بدل `float:left`)، منع التمرير الأفقي والفراغات (`min-width:0` + `.flex-row`)، واختبار كل الـ10 تبويبات على مقاس موبايل `390×844` وسطح المكتب.
+- **زر «🆕 مهمة جديدة»** في الشريط العلوي وداخل بطاقة النتيجة ورسائل الخطأ/الإلغاء لتفريغ الصفحة بالكامل فوراً.
+- **التقسيم بالفصول / العلامات الزمنية (`chapters`)** + اكتشاف الفصول المدمجة داخل `M4A/M4B/MKV` + نسخها للتقسيم بضغطة واحدة.
+- **خيارات احترافية إضافية**: اسم مخصص للملف الناتج، **نغمة رنين 30ث + Fade**، **Noise Gate**، **De-Esser خفيف**، **اختيار مستوى معيار البث (`-14 / -16 / -19 / -23 LUFS`)**، وتطبيق حساسية حذف الصمت المقترحة من تقرير التحليل بضغطة واحدة.
+- **سجل مهام تفاعلي**: تشغيل معاينة صوتية، حفظ على الجهاز، تحميل، وحذف أي مهمة فردية أو مسح الكل.
+- **رفع مجزّأ ذكي 8 MB** مع إعادة محاولة 4 مرات + فحص سريع 3 عينات قبل حذف الصمت + انخفاض رام `remove_range` من `3.2 GB` إلى `~63 MB`.
