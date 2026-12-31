@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "6.2"
+APP_VERSION = "6.3"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 INSTANCE_TOKEN = secrets.token_urlsafe(24)
@@ -87,6 +87,11 @@ MIN_FREE_DISK_BYTES = 64 * 1024 * 1024  # 64 MB safety floor
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MB (أسرع بكثير للملفات الضخمة على Termux)
 MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB حد أقصى لكل شريحة
 MAX_HISTORY_ITEMS = 25
+LOCAL_SCAN_CACHE_TTL = 25.0  # ثوانٍ (تحديث بالخلفية عند انتهاء المهلة)
+LOCAL_SCAN_MAX_FILES = 500
+LOCAL_SCAN_PER_DIR_LIMIT = 1500
+LOCAL_SCAN_GLOBAL_LIMIT = 12000
+LOCAL_SCAN_TIME_BUDGET = 3.5  # ثوانٍ (يضمن عدم تعليق القائمة أبداً)
 
 AUDIO_EXTS = {
     ".mp3", ".m4a", ".m4b", ".wav", ".opus", ".ogg", ".oga", ".aac",
@@ -97,6 +102,12 @@ VIDEO_EXTS = {
     ".avi", ".flv", ".wmv", ".mpg", ".mpeg", ".ogv",
 }
 AUDIO_VIDEO_EXTS = AUDIO_EXTS | VIDEO_EXTS
+
+SKIP_SCAN_DIR_NAMES = {
+    "android", "dcim", "pictures", "camera", "screenshots", "thumbnails",
+    ".thumbnails", ".trash", ".trashed", ".cache", "cache", "node_modules",
+    ".git", "__pycache__", "lost.dir", "obb", "obbs",
+}
 
 EXTRA_MIME_TYPES = {
     ".mp3": "audio/mpeg",
@@ -131,27 +142,58 @@ LOCAL_SCAN_DIRS: list[tuple[Path, int]] = [
     (Path("/sdcard/Download"), 3),
     (Path("/sdcard/Recordings"), 3),
     (Path("/sdcard/Voice Recorder"), 2),
+    (Path("/sdcard/VoiceRecordings"), 2),
+    (Path("/sdcard/EasyVoiceRecorder"), 2),
+    (Path("/sdcard/Recorders"), 2),
+    (Path("/sdcard/Record"), 2),
     (Path("/sdcard/SoundRecorder"), 2),
-    (Path("/sdcard/Sounds"), 2),
-    (Path("/sdcard/MIUI/sound_recorder"), 2),
+    (Path("/sdcard/Sounds"), 3),
+    (Path("/sdcard/Audio"), 2),
+    (Path("/sdcard/Call"), 2),
+    (Path("/sdcard/CallRecordings"), 2),
+    (Path("/sdcard/MIUI/sound_recorder"), 3),
     (Path("/sdcard/Documents"), 2),
     (Path("/sdcard/Music"), 2),
     (Path("/sdcard/Podcasts"), 2),
     (Path("/sdcard/Audiobooks"), 2),
+    (Path("/sdcard/Ringtones"), 1),
+    (Path("/sdcard/Alarms"), 1),
+    (Path("/sdcard/Notifications"), 1),
     (Path("/sdcard/Telegram/Telegram Audio"), 2),
     (Path("/sdcard/Telegram/Telegram Documents"), 2),
     (Path("/sdcard/Telegram/Telegram Video"), 2),
     (Path("/sdcard/Android/media/org.telegram.messenger/Telegram/Telegram Audio"), 2),
+    (Path("/sdcard/Android/media/org.telegram.messenger/Telegram/Telegram Documents"), 2),
+    (Path("/sdcard/Android/media/org.telegram.messenger/Telegram/Telegram Video"), 2),
     (Path("/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Audio"), 2),
     (Path("/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes"), 3),
     (Path("/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"), 2),
     (Path("/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video"), 2),
     (Path.home() / "storage" / "downloads", 3),
     (Path.home() / "storage" / "music", 2),
+    (Path.home() / "storage" / "shared" / "Recordings", 3),
+    (Path.home() / "storage" / "shared" / "Voice Recorder", 2),
+    (Path.home() / "storage" / "shared" / "SoundRecorder", 2),
+    (Path.home() / "storage" / "shared" / "Sounds", 3),
+    (Path.home() / "storage" / "shared" / "MIUI" / "sound_recorder", 3),
+    (Path.home() / "storage" / "shared" / "Call", 2),
+    (Path.home() / "storage" / "shared" / "CallRecordings", 2),
+    (Path.home() / "storage" / "shared" / "Audio", 2),
+    (Path.home() / "storage" / "shared" / "Documents", 2),
+    (Path.home() / "storage" / "shared" / "Podcasts", 2),
+    (Path.home() / "storage" / "shared" / "Audiobooks", 2),
+    (Path.home() / "storage" / "shared" / "Download", 3),
     (Path.home() / "downloads", 3),
     (Path.home() / "Downloads", 3),
     (Path.home() / "Music", 2),
 ]
+
+LOCAL_FILES_LOCK = threading.Lock()
+LOCAL_FILES_CACHE: list[dict[str, Any]] = []
+LOCAL_FILES_CACHE_AT: float = 0.0
+LOCAL_FILES_SCAN_MS: int = 0
+LOCAL_FILES_TRUNCATED: bool = False
+LOCAL_FILES_SCANNING: bool = False
 
 SAVE_EXPORT_CANDIDATES = [
     Path("/sdcard/Download/Audio_Factory_Out"),
@@ -435,69 +477,194 @@ def kill_process_tree(proc: subprocess.Popen | None) -> None:
             pass
 
 
-def list_local_media_files(limit: int = 200) -> list[dict[str, Any]]:
-    found: list[tuple[float, Path]] = []
-    seen_real: set[str] = set()
-    seen_dirs: set[str] = set()
-    max_scanned = 3000
-    scanned_count = 0
+def invalidate_local_files_cache() -> None:
+    global LOCAL_FILES_CACHE_AT
+    with LOCAL_FILES_LOCK:
+        LOCAL_FILES_CACHE_AT = 0.0
 
-    def _scan_dir(directory: Path, depth: int) -> None:
-        nonlocal scanned_count
-        if depth < 0 or scanned_count >= max_scanned:
+
+def _scan_local_media_files_now(limit: int = LOCAL_SCAN_MAX_FILES) -> tuple[list[dict[str, Any]], int, bool]:
+    t0 = time.monotonic()
+    deadline = t0 + LOCAL_SCAN_TIME_BUDGET
+    found: list[tuple[float, int, str, str, str, bool]] = []
+    seen_files: set[tuple[int, int]] = set()
+    seen_dirs: set[tuple[int, int]] = set()
+    global_scanned = 0
+    truncated = False
+
+    def _scan_dir(dir_path: str, folder_name: str, depth: int) -> None:
+        nonlocal global_scanned, truncated
+        if depth < 0 or global_scanned >= LOCAL_SCAN_GLOBAL_LIMIT:
+            truncated = True
             return
+        if time.monotonic() > deadline:
+            truncated = True
+            return
+        subdirs: list[tuple[str, str]] = []
+        dir_seen = 0
         try:
-            d_real = str(directory.resolve())
-            if d_real in seen_dirs:
-                return
-            seen_dirs.add(d_real)
-            for item in directory.iterdir():
-                if scanned_count >= max_scanned:
-                    return
-                if item.name.startswith("."):
-                    continue
-                if item.is_symlink():
-                    continue
-                if item.is_file():
-                    scanned_count += 1
-                    if item.suffix.lower() in AUDIO_VIDEO_EXTS:
-                        try:
-                            real = str(item.resolve())
-                            if real not in seen_real:
-                                seen_real.add(real)
-                                st = item.stat()
-                                if st.st_size > 0:
-                                    found.append((st.st_mtime, item))
-                        except OSError:
-                            pass
-                elif item.is_dir() and depth > 0:
-                    _scan_dir(item, depth - 1)
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    if global_scanned >= LOCAL_SCAN_GLOBAL_LIMIT:
+                        truncated = True
+                        break
+                    if (global_scanned & 63) == 0 and time.monotonic() > deadline:
+                        truncated = True
+                        break
+                    name = entry.name
+                    if not name or name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            if dir_seen >= LOCAL_SCAN_PER_DIR_LIMIT:
+                                truncated = True
+                                continue
+                            global_scanned += 1
+                            dir_seen += 1
+                            dot = name.rfind(".")
+                            if dot <= 0:
+                                continue
+                            ext = name[dot:].lower()
+                            if ext not in AUDIO_VIDEO_EXTS:
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_size <= 0:
+                                continue
+                            fkey = (st.st_dev, st.st_ino)
+                            if fkey in seen_files:
+                                continue
+                            seen_files.add(fkey)
+                            found.append((st.st_mtime, st.st_size, entry.path, name, folder_name, ext in VIDEO_EXTS))
+                        elif depth > 0 and entry.is_dir(follow_symlinks=False):
+                            if name.lower() in SKIP_SCAN_DIR_NAMES:
+                                continue
+                            st_d = entry.stat(follow_symlinks=False)
+                            dkey = (st_d.st_dev, st_d.st_ino)
+                            if dkey in seen_dirs:
+                                continue
+                            seen_dirs.add(dkey)
+                            subdirs.append((entry.path, name))
+                    except OSError:
+                        continue
         except OSError:
-            pass
+            return
+        for sp, sn in subdirs:
+            if global_scanned >= LOCAL_SCAN_GLOBAL_LIMIT or time.monotonic() > deadline:
+                truncated = True
+                break
+            _scan_dir(sp, sn, depth - 1)
 
     for base, depth in LOCAL_SCAN_DIRS:
-        if base.is_dir():
-            _scan_dir(base, depth=depth)
+        if time.monotonic() > deadline or global_scanned >= LOCAL_SCAN_GLOBAL_LIMIT:
+            truncated = True
+            break
+        try:
+            st_root = os.stat(base)
+            if (st_root.st_mode & 0o170000) != 0o040000:
+                continue
+            rkey = (st_root.st_dev, st_root.st_ino)
+            if rkey in seen_dirs:
+                continue
+            seen_dirs.add(rkey)
+            _scan_dir(str(base), base.name, depth)
+        except OSError:
+            continue
 
     found.sort(key=lambda x: x[0], reverse=True)
-    out = []
-    for mtime, p in found[:limit]:
-        try:
-            sz = p.stat().st_size
-            if sz <= 0:
-                continue
-            out.append({
-                "path": str(p),
-                "name": p.name,
-                "folder": p.parent.name,
-                "size": format_size(sz),
-                "bytes": sz,
-                "is_video": p.suffix.lower() in VIDEO_EXTS,
-                "mtime": int(mtime),
-            })
-        except OSError:
-            pass
-    return out
+    out = [
+        {
+            "path": path_s,
+            "name": name,
+            "folder": folder_name,
+            "size": format_size(sz),
+            "bytes": sz,
+            "is_video": is_vid,
+            "mtime": int(mtime),
+        }
+        for mtime, sz, path_s, name, folder_name, is_vid in found[:limit]
+    ]
+    scan_ms = int(round((time.monotonic() - t0) * 1000))
+    return out, scan_ms, truncated
+
+
+def _refresh_local_cache_bg() -> None:
+    global LOCAL_FILES_CACHE, LOCAL_FILES_CACHE_AT, LOCAL_FILES_SCAN_MS, LOCAL_FILES_TRUNCATED, LOCAL_FILES_SCANNING
+    try:
+        files, scan_ms, trunc = _scan_local_media_files_now()
+        with LOCAL_FILES_LOCK:
+            LOCAL_FILES_CACHE = files
+            LOCAL_FILES_CACHE_AT = time.time()
+            LOCAL_FILES_SCAN_MS = scan_ms
+            LOCAL_FILES_TRUNCATED = trunc
+    finally:
+        with LOCAL_FILES_LOCK:
+            LOCAL_FILES_SCANNING = False
+
+
+def warm_local_files_cache_async() -> None:
+    global LOCAL_FILES_SCANNING
+    with LOCAL_FILES_LOCK:
+        if LOCAL_FILES_SCANNING:
+            return
+        LOCAL_FILES_SCANNING = True
+    threading.Thread(target=_refresh_local_cache_bg, daemon=True).start()
+
+
+def list_local_media_files(limit: int = LOCAL_SCAN_MAX_FILES, force_refresh: bool = False) -> list[dict[str, Any]]:
+    return get_local_media_files_payload(limit=limit, force_refresh=force_refresh)["files"]
+
+
+def get_local_media_files_payload(limit: int = LOCAL_SCAN_MAX_FILES, force_refresh: bool = False) -> dict[str, Any]:
+    global LOCAL_FILES_CACHE, LOCAL_FILES_CACHE_AT, LOCAL_FILES_SCAN_MS, LOCAL_FILES_TRUNCATED, LOCAL_FILES_SCANNING
+    now = time.time()
+    with LOCAL_FILES_LOCK:
+        has_cache = LOCAL_FILES_CACHE_AT > 0
+        is_fresh = has_cache and (now - LOCAL_FILES_CACHE_AT) < LOCAL_SCAN_CACHE_TTL
+        cached_files = LOCAL_FILES_CACHE[:limit]
+        cached_ms = LOCAL_FILES_SCAN_MS
+        cached_trunc = LOCAL_FILES_TRUNCATED
+        scanning = LOCAL_FILES_SCANNING
+
+    if is_fresh and not force_refresh:
+        return {
+            "files": cached_files,
+            "count": len(cached_files),
+            "scan_ms": cached_ms,
+            "cached": True,
+            "scanning": scanning,
+            "truncated": cached_trunc,
+        }
+
+    # Stale-while-revalidate: أعد القائمة المخزّنة فوراً وحدّث في الخلفية!
+    if has_cache and not force_refresh:
+        warm_local_files_cache_async()
+        return {
+            "files": cached_files,
+            "count": len(cached_files),
+            "scan_ms": cached_ms,
+            "cached": True,
+            "scanning": True,
+            "truncated": cached_trunc,
+        }
+
+    files, scan_ms, trunc = _scan_local_media_files_now(limit=LOCAL_SCAN_MAX_FILES)
+    with LOCAL_FILES_LOCK:
+        LOCAL_FILES_CACHE = files
+        LOCAL_FILES_CACHE_AT = time.time()
+        LOCAL_FILES_SCAN_MS = scan_ms
+        LOCAL_FILES_TRUNCATED = trunc
+        LOCAL_FILES_SCANNING = False
+    trimmed = files[:limit]
+    return {
+        "files": trimmed,
+        "count": len(trimmed),
+        "scan_ms": scan_ms,
+        "cached": False,
+        "scanning": False,
+        "truncated": trunc,
+    }
 
 
 def validate_local_path(raw_path: str) -> Path | None:
@@ -553,6 +720,7 @@ def save_output_to_device(src_file: Path) -> Path:
     try:
         shutil.copy2(src_file, tmp_dst)
         tmp_dst.replace(dst)
+        invalidate_local_files_cache()
     finally:
         tmp_dst.unlink(missing_ok=True)
     return dst
@@ -641,8 +809,84 @@ def cleanup_old_jobs(force_all: bool = False) -> int:
     return removed
 
 
-def probe_media(path: Path, full: bool = False) -> dict[str, Any]:
-    """يفحص الملف بـ ffprobe (مهلة 15 ثانية لمنع التعليق على الملفات التالفة)."""
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    job: JobState | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, str, str]:
+    """يشغّل أمراً قصيراً (مثل ffprobe أو volumedetect) مع إمكانية القتل الفوري عند الإلغاء."""
+    if job is not None:
+        with job.lock:
+            if job.cancel_requested:
+                return -9, "", ""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+    except Exception:
+        return -1, "", ""
+
+    if job is not None:
+        with job.lock:
+            job.proc = proc
+            if job.cancel_requested:
+                kill_process_tree(proc)
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    def _drain(stream: Any, out: list[str]) -> None:
+        try:
+            data = stream.read(2 * 1024 * 1024)
+            if data:
+                out.append(data)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_parts), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_parts), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + timeout
+    try:
+        while proc.poll() is None:
+            if job is not None and job.cancel_requested:
+                kill_process_tree(proc)
+                break
+            if time.monotonic() > deadline:
+                kill_process_tree(proc)
+                break
+            time.sleep(0.05)
+    finally:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:
+            pass
+        t_out.join(timeout=0.3)
+        t_err.join(timeout=0.3)
+        if job is not None:
+            with job.lock:
+                if job.proc is proc:
+                    job.proc = None
+
+    return (proc.returncode if proc.returncode is not None else -9), "".join(stdout_parts), "".join(stderr_parts)
+
+
+def probe_media(path: Path, full: bool = False, job: JobState | None = None) -> dict[str, Any]:
+    """يفحص الملف بـ ffprobe (مهلة 15 ثانية وإلغاء فوري لمنع التعليق)."""
     info: dict[str, Any] = {
         "duration": 0.0,
         "duration_hms": "00:00:00",
@@ -678,16 +922,9 @@ def probe_media(path: Path, full: bool = False) -> dict[str, Any]:
         if full:
             ffprobe_cmd += ["-show_chapters"]
         ffprobe_cmd += ["-of", "json", str(path)]
-        res = subprocess.run(
-            ffprobe_cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            data = json.loads(res.stdout)
+        rc, out_txt, _ = _run_cancellable_subprocess(ffprobe_cmd, job=job, timeout=15.0)
+        if rc == 0 and out_txt.strip():
+            data = json.loads(out_txt)
             fmt = data.get("format") or {}
             streams = data.get("streams") or []
             audio_streams = []
@@ -1078,13 +1315,21 @@ def run_ffmpeg_with_progress(
             proc.stdout.close()
         except Exception:
             pass
-        err_thread.join(timeout=3)
-        try:
-            proc.stderr.close()
-        except Exception:
-            pass
+        if job.cancel_requested:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+            err_thread.join(timeout=0.3)
+        else:
+            err_thread.join(timeout=3)
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
         with job.lock:
-            job.proc = None
+            if job.proc is proc:
+                job.proc = None
 
     with job.lock:
         if job.cancel_requested:
@@ -1101,8 +1346,13 @@ def escape_concat_path(path: Path) -> str:
     return str(path.resolve()).replace("'", "'\\''")
 
 
-def sample_audio_volume_db(path: Path, duration_sec: float, audio_track: int = 0) -> tuple[float | None, float | None]:
-    """فحص سريع جداً لمتوسط وأعلى شدة صوت (3 عينات × 10 ثوانٍ) لتجنب إعادة تشغيل ملف 4 ساعات مرتين."""
+def sample_audio_volume_db(
+    path: Path,
+    duration_sec: float,
+    audio_track: int = 0,
+    job: JobState | None = None,
+) -> tuple[float | None, float | None]:
+    """فحص سريع جداً لمتوسط وأعلى شدة صوت (3 عينات × 10 ثوانٍ) مع إلغاء فوري."""
     if duration_sec < 30:
         offsets = [0.0]
         win = max(5.0, duration_sec)
@@ -1112,17 +1362,21 @@ def sample_audio_volume_db(path: Path, duration_sec: float, audio_track: int = 0
     means: list[float] = []
     maxes: list[float] = []
     for off in offsets:
+        if job is not None and job.cancel_requested:
+            break
         try:
-            res = subprocess.run(
+            _, _, txt = _run_cancellable_subprocess(
                 [
                     "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info",
                     "-ss", f"{off:.2f}", "-t", f"{win:.2f}", "-i", str(path),
                     "-map", f"0:a:{audio_track}", "-vn", "-sn", "-dn",
                     "-af", "volumedetect", "-f", "null", "-",
                 ],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False,
+                job=job,
+                timeout=8.0,
             )
-            txt = res.stderr or ""
+            if job is not None and job.cancel_requested:
+                break
             m_mean = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", txt)
             m_max = re.search(r"max_volume:\s*([-\d.]+)\s*dB", txt)
             if m_mean:
@@ -1159,7 +1413,13 @@ def execute_job_worker(
             if not ok_disk:
                 raise RuntimeError(f"المساحة الحرة منخفضة جداً ({format_size(free_bytes)}). فرّغ مساحة أولاً.")
 
-            media = probe_media(in_path, full=True)
+            media = probe_media(in_path, full=True, job=job)
+            with job.lock:
+                if job.cancel_requested:
+                    job.status = "cancelled"
+                    job.message = "تم إلغاء العملية فوراً."
+                    job.finished_at = time.time()
+                    return
             duration = media["duration"]
             with job.lock:
                 job.duration_sec = duration
@@ -1810,15 +2070,21 @@ def execute_job_worker(
                         duration,
                         threads=threads,
                     )
-                    out_dur = probe_media(out_path)["duration"] if (run_ok and out_path.is_file() and out_path.stat().st_size > 256) else 0.0
+                    out_dur = (
+                        probe_media(out_path, job=job)["duration"]
+                        if (run_ok and not job.cancel_requested and out_path.is_file() and out_path.stat().st_size > 256)
+                        else 0.0
+                    )
                     return run_ok, run_err, out_dur
 
-                if auto_thresh and duration >= 30.0:
+                if auto_thresh and duration >= 30.0 and not job.cancel_requested:
                     with job.lock:
                         job.message = "جاري قياس مستوى الصوت سريعاً (عينات) لضبط الحساسية..."
-                    s_mean, s_max = sample_audio_volume_db(in_path, duration, audio_track=audio_track)
+                    s_mean, s_max = sample_audio_volume_db(in_path, duration, audio_track=audio_track, job=job)
+                    if job.cancel_requested:
+                        ok, err = False, "تم إلغاء العملية فوراً."
                     # لو كان التسجيل هادئاً (القمة أقل من أو قريبة جداً من العتبة المختارة)، نضبطها قبل بدء المعالجة الكاملة
-                    if s_max is not None and s_max > -80.0 and s_max < thresh_num + 4.0:
+                    elif s_max is not None and s_max > -80.0 and s_max < thresh_num + 4.0:
                         base_ref = s_mean if (s_mean is not None and s_mean > -80.0) else s_max
                         suggested = max(-60, min(thresh_num - 6, int(math.floor(base_ref - 8.0))))
                         if suggested < thresh_num:
@@ -1829,7 +2095,10 @@ def execute_job_worker(
                                 )
                             thresh_num = suggested
 
-                ok, err, out_dur = _run_sil(thresh_num)
+                if not job.cancel_requested:
+                    ok, err, out_dur = _run_sil(thresh_num)
+                else:
+                    ok, err, out_dur = False, "تم إلغاء العملية فوراً.", 0.0
                 min_valid = min(1.0, duration * 0.05) if duration >= 5.0 else 0.1
                 if ok and duration >= 5.0 and out_dur < min_valid and not job.cancel_requested:
                     if auto_thresh and thresh_num > -52:
@@ -1880,17 +2149,33 @@ def execute_job_worker(
                     raise ValueError("يرجى اختيار ملفين صوتيين على الأقل للدمج.")
                 if len(input_paths) > MAX_MERGE_FILES:
                     raise ValueError(f"الحد الأقصى للدمج هو {MAX_MERGE_FILES} ملفات.")
-                probes = [probe_media(p) for p in input_paths]
-                for idx, pr in enumerate(probes):
-                    if not pr["has_audio"]:
-                        raise ValueError(f"الملف رقم {idx + 1} ({input_paths[idx].name}) لا يحتوي على مسار صوتي صالح.")
-                total_dur = sum(pr["duration"] for pr in probes)
-                gap_sec = safe_parse_float(cfg.get("merge_gap", 0), 0.0, 0.0, 10.0)
-                crossfade_sec = safe_parse_float(cfg.get("merge_crossfade", 0), 0.0, 0.0, 5.0)
-                fast_merge = bool(cfg.get("fast_merge", False)) and not has_eq_or_fx and gap_sec < 0.05 and crossfade_sec < 0.05 and not meta_args
-                n = len(input_paths)
+                probes = []
+                for p in input_paths:
+                    if job.cancel_requested:
+                        break
+                    probes.append(probe_media(p, job=job))
+                if job.cancel_requested:
+                    ok, err = False, "تم إلغاء العملية فوراً."
+                    continue_merge = False
+                else:
+                    continue_merge = True
+                    for idx, pr in enumerate(probes):
+                        if not pr["has_audio"]:
+                            raise ValueError(f"الملف رقم {idx + 1} ({input_paths[idx].name}) لا يحتوي على مسار صوتي صالح.")
+                if continue_merge:
+                    total_dur = sum(pr["duration"] for pr in probes)
+                    gap_sec = safe_parse_float(cfg.get("merge_gap", 0), 0.0, 0.0, 10.0)
+                    crossfade_sec = safe_parse_float(cfg.get("merge_crossfade", 0), 0.0, 0.0, 5.0)
+                    fast_merge = bool(cfg.get("fast_merge", False)) and not has_eq_or_fx and gap_sec < 0.05 and crossfade_sec < 0.05 and not meta_args
+                    n = len(input_paths)
+                else:
+                    total_dur = 0.0
+                    gap_sec = 0.0
+                    crossfade_sec = 0.0
+                    fast_merge = False
+                    n = 0
 
-                if fast_merge:
+                if continue_merge and fast_merge:
                     # تحقق من تطابق الكودك/التردد/القنوات قبل النسخ المباشر
                     c0 = probes[0]
                     same_spec = all(
@@ -2014,97 +2299,103 @@ def execute_job_worker(
                 ok, err, stats_txt = run_ffmpeg_with_progress(
                     job, args, duration, threads=threads, capture_stderr_all=True
                 )
-                mean_vol = None
-                max_vol = None
-                m_mean = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", stats_txt)
-                m_max = re.search(r"max_volume:\s*([-\d.]+)\s*dB", stats_txt)
-                if m_mean:
-                    mean_vol = float(m_mean.group(1))
-                if m_max:
-                    max_vol = float(m_max.group(1))
-                sil_durs = [float(x) for x in re.findall(r"silence_duration:\s*([\d.]+)", stats_txt)]
-                total_sil = round(sum(sil_durs), 1)
-                sil_pct = round((total_sil / duration) * 100.0, 1) if duration > 0 else 0.0
+                if ok and not job.cancel_requested:
+                    mean_vol = None
+                    max_vol = None
+                    m_mean = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", stats_txt)
+                    m_max = re.search(r"max_volume:\s*([-\d.]+)\s*dB", stats_txt)
+                    if m_mean:
+                        mean_vol = float(m_mean.group(1))
+                    if m_max:
+                        max_vol = float(m_max.group(1))
+                    sil_durs = [float(x) for x in re.findall(r"silence_duration:\s*([\d.]+)", stats_txt)]
+                    total_sil = round(sum(sil_durs), 1)
+                    sil_pct = round((total_sil / duration) * 100.0, 1) if duration > 0 else 0.0
 
-                estimates = {}
-                if duration > 0:
-                    for br in (16, 24, 32, 48, 64, 96, 128, 192):
-                        estimates[f"{br}k"] = format_size(int((br * 1000 / 8) * duration))
+                    estimates = {}
+                    if duration > 0:
+                        for br in (16, 24, 32, 48, 64, 96, 128, 192):
+                            estimates[f"{br}k"] = format_size(int((br * 1000 / 8) * duration))
 
-                suggested_sil_db = -35
-                if mean_vol is not None and mean_vol > -80.0:
-                    suggested_sil_db = max(-60, min(-20, int(math.floor(mean_vol - 8.0))))
-                elif max_vol is not None and max_vol > -80.0:
-                    suggested_sil_db = max(-60, min(-20, int(math.floor(max_vol - 16.0))))
+                    suggested_sil_db = -35
+                    if mean_vol is not None and mean_vol > -80.0:
+                        suggested_sil_db = max(-60, min(-20, int(math.floor(mean_vol - 8.0))))
+                    elif max_vol is not None and max_vol > -80.0:
+                        suggested_sil_db = max(-60, min(-20, int(math.floor(max_vol - 16.0))))
 
-                report_data = {
-                    "filename": job.orig_name,
-                    "format": media["format_name"],
-                    "codec": media["codec"],
-                    "duration_hms": media["duration_hms"],
-                    "duration_sec": round(duration, 2),
-                    "size_human": media["size_human"],
-                    "bitrate_kbps": media["bitrate_kbps"],
-                    "sample_rate": media["sample_rate"],
-                    "channels": media["channels"],
-                    "channel_layout": media["channel_layout"],
-                    "has_video": media["has_video"],
-                    "audio_streams": media["audio_streams"],
-                    "chapters": media["chapters"],
-                    "tags": media["tags"],
-                    "mean_volume_db": mean_vol,
-                    "max_volume_db": max_vol,
-                    "suggested_silence_db": suggested_sil_db,
-                    "silence_count": len(sil_durs),
-                    "silence_total_sec": total_sil,
-                    "silence_total_hms": format_hms(total_sil),
-                    "silence_pct": sil_pct,
-                    "size_estimates": estimates,
-                }
-                out_path = job.job_dir / f"{stem}_report.txt"
-                lines = [
-                    f"=== تقرير تحليل الصوت — Audio Factory Pro v{APP_VERSION} ===",
-                    f"الملف: {job.orig_name}",
-                    f"الحجم: {media['size_human']} ({media['size_bytes']} bytes)",
-                    f"المدة: {media['duration_hms']} ({duration:.2f} ثانية)",
-                    f"الحاوية: {media['format_name']}",
-                    f"الكودك الأساسي: {media['codec']}",
-                    f"معدل البت: {media['bitrate_kbps']} kbps",
-                    f"تردد العينات: {media['sample_rate']} Hz",
-                    f"عدد القنوات: {media['channels']} ({media['channel_layout'] or '-'})",
-                    f"مسارات الصوت: {len(media['audio_streams'])}",
-                    f"متوسط شدة الصوت (Mean): {mean_vol if mean_vol is not None else 'N/A'} dB",
-                    f"أعلى قمة صوت (Peak): {max_vol if max_vol is not None else 'N/A'} dB",
-                    f"حساسية حذف الصمت المقترحة: {suggested_sil_db} dB",
-                    f"فترات الصمت (>=1ث عند {sil_thresh}dB): {len(sil_durs)} فترة — المجموع {format_hms(total_sil)} ({sil_pct}%)",
-                    "",
-                    "--- الحجم المتوقع بعد التحويل ---",
-                ]
-                for k, v in estimates.items():
-                    lines.append(f"  {k}: ≈ {v}")
-                if media["chapters"]:
-                    lines.append("")
-                    lines.append("--- الفصول المدمجة (Chapters) ---")
-                    for ch in media["chapters"]:
-                        lines.append(f"  {ch['start_hms']} {ch['title']}")
-                if media["tags"]:
-                    lines.append("")
-                    lines.append("--- بيانات التعريف (Metadata) ---")
-                    for tk, tv in media["tags"].items():
-                        lines.append(f"  {tk}: {tv}")
-                out_path.write_text("\n".join(lines), encoding="utf-8")
-                ok = True
+                    report_data = {
+                        "filename": job.orig_name,
+                        "format": media["format_name"],
+                        "codec": media["codec"],
+                        "duration_hms": media["duration_hms"],
+                        "duration_sec": round(duration, 2),
+                        "size_human": media["size_human"],
+                        "bitrate_kbps": media["bitrate_kbps"],
+                        "sample_rate": media["sample_rate"],
+                        "channels": media["channels"],
+                        "channel_layout": media["channel_layout"],
+                        "has_video": media["has_video"],
+                        "audio_streams": media["audio_streams"],
+                        "chapters": media["chapters"],
+                        "tags": media["tags"],
+                        "mean_volume_db": mean_vol,
+                        "max_volume_db": max_vol,
+                        "suggested_silence_db": suggested_sil_db,
+                        "silence_count": len(sil_durs),
+                        "silence_total_sec": total_sil,
+                        "silence_total_hms": format_hms(total_sil),
+                        "silence_pct": sil_pct,
+                        "size_estimates": estimates,
+                    }
+                    out_path = job.job_dir / f"{stem}_report.txt"
+                    lines = [
+                        f"=== تقرير تحليل الصوت — Audio Factory Pro v{APP_VERSION} ===",
+                        f"الملف: {job.orig_name}",
+                        f"الحجم: {media['size_human']} ({media['size_bytes']} bytes)",
+                        f"المدة: {media['duration_hms']} ({duration:.2f} ثانية)",
+                        f"الحاوية: {media['format_name']}",
+                        f"الكودك الأساسي: {media['codec']}",
+                        f"معدل البت: {media['bitrate_kbps']} kbps",
+                        f"تردد العينات: {media['sample_rate']} Hz",
+                        f"عدد القنوات: {media['channels']} ({media['channel_layout'] or '-'})",
+                        f"مسارات الصوت: {len(media['audio_streams'])}",
+                        f"متوسط شدة الصوت (Mean): {mean_vol if mean_vol is not None else 'N/A'} dB",
+                        f"أعلى قمة صوت (Peak): {max_vol if max_vol is not None else 'N/A'} dB",
+                        f"حساسية حذف الصمت المقترحة: {suggested_sil_db} dB",
+                        f"فترات الصمت (>=1ث عند {sil_thresh}dB): {len(sil_durs)} فترة — المجموع {format_hms(total_sil)} ({sil_pct}%)",
+                        "",
+                        "--- الحجم المتوقع بعد التحويل ---",
+                    ]
+                    for k, v in estimates.items():
+                        lines.append(f"  {k}: ≈ {v}")
+                    if media["chapters"]:
+                        lines.append("")
+                        lines.append("--- الفصول المدمجة (Chapters) ---")
+                        for ch in media["chapters"]:
+                            lines.append(f"  {ch['start_hms']} {ch['title']}")
+                    if media["tags"]:
+                        lines.append("")
+                        lines.append("--- بيانات التعريف (Metadata) ---")
+                        for tk, tv in media["tags"].items():
+                            lines.append(f"  {tk}: {tv}")
+                    out_path.write_text("\n".join(lines), encoding="utf-8")
+                    ok = True
 
             else:
                 raise ValueError(f"عملية غير معروفة: {action}")
 
-            if not ok or out_path is None or not out_path.is_file() or out_path.stat().st_size == 0:
+            if job.cancel_requested or not ok or out_path is None or not out_path.is_file() or out_path.stat().st_size == 0:
                 if out_path and out_path.exists():
                     out_path.unlink(missing_ok=True)
                 with job.lock:
-                    job.status = "cancelled" if job.cancel_requested else "error"
-                    job.error = err or "فشلت المعالجة أو الملف الناتج فارغ."
-                    job.message = job.error
+                    if job.cancel_requested:
+                        job.status = "cancelled"
+                        job.error = "تم إلغاء العملية فوراً."
+                        job.message = "تم إلغاء العملية فوراً."
+                    else:
+                        job.status = "error"
+                        job.error = err or "فشلت المعالجة أو الملف الناتج فارغ."
+                        job.message = job.error
                     job.finished_at = time.time()
                 return
 
@@ -2114,27 +2405,42 @@ def execute_job_worker(
             dl_url = f"/download/{job.job_id}/{quoted_name}"
             st_url = f"/stream/{job.job_id}/{quoted_name}"
             playable = out_path.suffix.lower() in (".mp3", ".m4a", ".wav", ".opus", ".ogg", ".oga", ".aac", ".flac")
+            remove_cancelled_out = False
             with job.lock:
-                job.status = "done"
-                job.progress = 100.0
-                job.eta_sec = 0.0
-                job.out_filename = out_path.name
-                job.download_url = dl_url
-                job.stream_url = st_url
-                job.is_audio_playable = playable
-                job.new_size = new_size
-                job.saved_pct = saved_pct
-                job.report = report_data
-                job.message = "اكتملت المعالجة بنجاح!"
-                job.finished_at = time.time()
+                if job.cancel_requested:
+                    job.status = "cancelled"
+                    job.error = "تم إلغاء العملية فوراً."
+                    job.message = "تم إلغاء العملية فوراً."
+                    job.finished_at = time.time()
+                    remove_cancelled_out = True
+                else:
+                    job.status = "done"
+                    job.progress = 100.0
+                    job.eta_sec = 0.0
+                    job.out_filename = out_path.name
+                    job.download_url = dl_url
+                    job.stream_url = st_url
+                    job.is_audio_playable = playable
+                    job.new_size = new_size
+                    job.saved_pct = saved_pct
+                    job.report = report_data
+                    job.message = "اكتملت المعالجة بنجاح!"
+                    job.finished_at = time.time()
+            if remove_cancelled_out:
+                out_path.unlink(missing_ok=True)
 
         except Exception as exc:
             if out_path and out_path.exists():
                 out_path.unlink(missing_ok=True)
             with job.lock:
-                job.status = "cancelled" if job.cancel_requested else "error"
-                job.error = str(exc)
-                job.message = str(exc)
+                if job.cancel_requested:
+                    job.status = "cancelled"
+                    job.error = "تم إلغاء العملية فوراً."
+                    job.message = "تم إلغاء العملية فوراً."
+                else:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.message = str(exc)
                 job.finished_at = time.time()
         finally:
             if delete_inputs_after:
@@ -2154,7 +2460,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="af-token" content="__AF_TOKEN__" />
-<title>مصنع الصوتيات Pro v6.2</title>
+<title>مصنع الصوتيات Pro v6.3</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏭</text></svg>" />
 <style>
   :root {
@@ -2412,7 +2718,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>🏭 مصنع الصوتيات Pro v6.2</h1>
+    <h1>🏭 مصنع الصوتيات Pro v6.3</h1>
     <p>أوفلاين 100% على موبايلك — محصّن، شامل 10 أدوات + فحص وفصول، ومريح تماماً</p>
     <div class="top-bar">
       <span class="pill" id="engineBadge">جاري الفحص...</span>
@@ -2441,7 +2747,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="localPickerWrap" class="hidden">
       <label for="localSearch">ابحث أو اختر مباشرة من التنزيلات / تليجرام / واتساب / التسجيلات (0 ثانية نقل!):</label>
       <input type="search" id="localSearch" placeholder="🔍 اكتب جزءاً من اسم الملف أو المجلد..." style="margin-bottom:6px;" />
-      <select id="localFileSelect"><option value="">جاري تحميل القائمة...</option></select>
+      <select id="localFileSelect"><option value="">جاري تجهيز قائمة الصوتيات...</option></select>
+      <div class="hint" id="localScanMeta" style="margin-top:4px;font-size:0.74rem;min-height:16px;"></div>
       <div class="flex-row" style="margin-top:6px;">
         <button type="button" class="mini-btn" id="refreshLocalBtn" style="margin-top:0;">🔄 تحديث القائمة</button>
         <button type="button" class="mini-btn hidden" id="addLocalMergeBtn" style="margin-top:0;">➕ إضافة لقائمة الدمج</button>
@@ -2955,11 +3262,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let activeJobId = null;
   let activeXhr = null;
   let activeUploadId = null;
+  let activeUploadIsMerge = false;
+  let activeAbortCtrl = null;
+  let activeRetryTimer = null;
+  let activeRetryResolve = null;
+  let taskEpoch = 0;
+  let isBusyStarting = false;
   let uploadCancelled = false;
   let pollTimer = null;
+  let pollInFlight = false;
   let pollErrors = 0;
   let playerUrl = null;
   let toastTimer = null;
+  let probeEpoch = 0;
+  let probeAbortCtrl = null;
+  let largeMatchEpoch = 0;
+  let localFetchInFlight = false;
+  let localLastLoadedAt = 0;
 
   const fileInput = document.getElementById("fileInput");
   const dropzone = document.getElementById("dropzone");
@@ -2969,6 +3288,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const player = document.getElementById("audioPlayer");
   const localSelect = document.getElementById("localFileSelect");
   const localSearch = document.getElementById("localSearch");
+  const localScanMeta = document.getElementById("localScanMeta");
   const largeFileBanner = document.getElementById("largeFileBanner");
   const statusBox = document.getElementById("statusBox");
   const histPlayer = document.getElementById("histPreviewPlayer");
@@ -2984,6 +3304,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {}, { "X-AF-Token": AF_TOKEN });
     return fetch(url, Object.assign({}, opts, { headers }));
+  }
+
+  function fireCancelCleanup(url) {
+    // إرسال أمر الإلغاء/التنظيف في الخلفية فوراً بدون تجميد الصفحة إطلاقاً
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 3500);
+      fetch(url, {
+        method: "POST",
+        headers: { "X-AF-Token": AF_TOKEN },
+        keepalive: true,
+        signal: ctrl.signal,
+      }).finally(() => clearTimeout(t)).catch(() => {});
+    } catch (_) {}
+  }
+
+  function abortPendingRetry() {
+    if (activeRetryTimer) {
+      clearTimeout(activeRetryTimer);
+      activeRetryTimer = null;
+    }
+    if (activeRetryResolve) {
+      const fn = activeRetryResolve;
+      activeRetryResolve = null;
+      fn();
+    }
+  }
+
+  function abortableSleep(ms, epoch) {
+    return new Promise(resolve => {
+      if (uploadCancelled || epoch !== taskEpoch) { resolve(); return; }
+      activeRetryResolve = resolve;
+      activeRetryTimer = setTimeout(() => {
+        activeRetryTimer = null;
+        if (activeRetryResolve === resolve) activeRetryResolve = null;
+        resolve();
+      }, ms);
+    });
   }
 
   function escHtml(s) {
@@ -3032,7 +3390,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   apiFetch("/api/health").then(r => r.json()).then(d => {
     document.getElementById("engineBadge").textContent =
-      d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.2"} جاهز` : "⚠️ FFmpeg غير مثبت";
+      d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.3"} جاهز` : "⚠️ FFmpeg غير مثبت";
     if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
     if (d.export_dir) exportFolderLabel = d.export_dir;
     if (d.encoders) {
@@ -3123,26 +3481,76 @@ HTML_PAGE = r"""<!DOCTYPE html>
       ).join("");
   }
 
-  async function loadLocalFiles() {
-    localSelect.innerHTML = `<option value="">جاري فحص ملفات الجهاز...</option>`;
+  async function loadLocalFiles(forceRefresh = false, silent = false) {
+    if (localFetchInFlight && !forceRefresh) return;
+    // إذا كان لدينا كاش حديث ولم يُطلب تحديث يدوي، اعرضه في 0ms!
+    if (!forceRefresh && localFilesCache.length && (Date.now() - localLastLoadedAt) < 20000) {
+      renderLocalOptions();
+      return;
+    }
+    const refreshBtn = document.getElementById("refreshLocalBtn");
+    const prevSelectedPath = (localSelect.value !== "" && filteredLocalFiles[localSelect.value])
+      ? filteredLocalFiles[localSelect.value].path
+      : "";
+    localFetchInFlight = true;
+    if (localFilesCache.length) {
+      // لا تمسح القائمة المعروضة أبداً أثناء التحديث
+      if (!silent) localScanMeta.textContent = "⏳ جاري تحديث القائمة في الخلفية...";
+    } else if (!silent) {
+      localSelect.innerHTML = `<option value="">جاري فحص ملفات الجهاز...</option>`;
+      localScanMeta.textContent = "";
+    }
+    if (forceRefresh && refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "⏳ جاري التحديث...";
+    }
     try {
-      const r = await apiFetch("/api/local-files");
+      const url = forceRefresh ? `/api/local-files?refresh=1&t=${Date.now()}` : `/api/local-files?t=${Date.now()}`;
+      const r = await apiFetch(url);
       if (r.status === 403) {
-        localSelect.innerHTML = `<option value="">⚠️ أُعيد تشغيل السيرفر — حدّث الصفحة</option>`;
-        showToast("أُعيد تشغيل السيرفر — اضغط تحديث الصفحة (Reload)", true);
+        if (!localFilesCache.length) localSelect.innerHTML = `<option value="">⚠️ أُعيد تشغيل السيرفر — حدّث الصفحة</option>`;
+        if (!silent) showToast("أُعيد تشغيل السيرفر — اضغط تحديث الصفحة (Reload)", true);
         return;
       }
       if (!r.ok) throw new Error("HTTP " + r.status);
       const d = await r.json();
       localFilesCache = d.files || [];
+      localLastLoadedAt = Date.now();
       renderLocalOptions();
+      if (prevSelectedPath) {
+        const restoredIdx = filteredLocalFiles.findIndex(x => x.path === prevSelectedPath);
+        if (restoredIdx >= 0) localSelect.value = String(restoredIdx);
+      }
+      const ms = typeof d.scan_ms === "number" ? d.scan_ms : 0;
+      const cnt = localFilesCache.length;
+      const truncNote = d.truncated ? " (أول " + cnt + " — استخدم البحث)" : "";
+      localScanMeta.textContent = cnt
+        ? `⚡ تم رصد ${cnt} ملف${truncNote} • ${ms}ms${d.cached ? " (جاهز من الذاكرة)" : ""}`
+        : `لا توجد ملفات وسائط في مجلدات الجهاز (${ms}ms)`;
+      if (forceRefresh && !silent) showToast(`⚡ تم تحديث القائمة: ${cnt} ملف (${ms}ms)`);
+      // إن كان السيرفر يحدّث الكاش القديم بالخلفية، اسحب النسخة الجديدة تلقائياً بعد 1.2 ثانية
+      if (d.scanning && !forceRefresh) {
+        setTimeout(() => { if (!localFetchInFlight) loadLocalFiles(false, true); }, 1200);
+      }
     } catch (_) {
-      localSelect.innerHTML = `<option value="">تعذر قراءة مجلدات الجهاز</option>`;
+      if (!localFilesCache.length) {
+        localSelect.innerHTML = `<option value="">تعذر قراءة مجلدات الجهاز</option>`;
+        if (!silent) localScanMeta.textContent = "⚠️ تعذر قراءة مجلدات الجهاز — اضغط تحديث.";
+      }
+    } finally {
+      localFetchInFlight = false;
+      if (forceRefresh && refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "🔄 تحديث القائمة";
+      }
     }
   }
 
+  // تحميل استباقي لقائمة الصوتيات في الخلفية لحظة فتح الصفحة
+  setTimeout(() => { loadLocalFiles(false, true); }, 80);
+
   localSearch.addEventListener("input", renderLocalOptions);
-  document.getElementById("refreshLocalBtn").addEventListener("click", loadLocalFiles);
+  document.getElementById("refreshLocalBtn").addEventListener("click", () => loadLocalFiles(true, false));
 
   document.getElementById("addLocalMergeBtn").addEventListener("click", () => {
     const idx = localSelect.value;
@@ -3161,8 +3569,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("srcLocalBtn").classList.toggle("active", mode === "local");
     document.getElementById("uploadPickerWrap").classList.toggle("hidden", mode !== "upload");
     document.getElementById("localPickerWrap").classList.toggle("hidden", mode !== "local");
-    if (mode === "local") loadLocalFiles();
-    else largeFileBanner.classList.add("hidden");
+    if (mode === "local") {
+      if (localFilesCache.length) renderLocalOptions();
+      loadLocalFiles(false, localFilesCache.length > 0);
+    } else {
+      largeFileBanner.classList.add("hidden");
+    }
     updateVisibility();
     renderMergeQueue();
   }
@@ -3170,6 +3582,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   document.getElementById("srcLocalBtn").addEventListener("click", () => setSourceMode("local"));
 
   localSelect.addEventListener("change", async () => {
+    if (probeAbortCtrl) { try { probeAbortCtrl.abort(); } catch (_) {} probeAbortCtrl = null; }
+    const myProbe = ++probeEpoch;
     const idx = localSelect.value;
     if (idx === "" || !filteredLocalFiles[idx]) {
       if (currentAction !== "merge") {
@@ -3188,15 +3602,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
       updateEstimates(f.bytes);
       releaseAudioPreview();
       player.classList.add("hidden");
+      const ctrl = new AbortController();
+      probeAbortCtrl = ctrl;
       try {
         const r = await apiFetch("/api/probe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ local_path: f.path }),
+          signal: ctrl.signal,
         });
+        if (myProbe !== probeEpoch) return;
         const d = await r.json();
-        if (d.ok && d.info) renderProbeInfo(d.info);
+        if (myProbe === probeEpoch && d.ok && d.info) renderProbeInfo(d.info);
       } catch (_) {}
+      finally {
+        if (probeAbortCtrl === ctrl) probeAbortCtrl = null;
+      }
     }
   });
 
@@ -3225,6 +3646,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function checkLargeFileLocalMatch(f) {
+    const myMatch = ++largeMatchEpoch;
     largeFileBanner.classList.add("hidden");
     largeFileBanner.innerHTML = "";
     if (!f || f.size < 25 * 1024 * 1024) return;
@@ -3234,11 +3656,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     try {
       if (!localFilesCache.length) {
         const r = await apiFetch("/api/local-files");
+        if (myMatch !== largeMatchEpoch) return;
         if (r.ok) {
           const d = await r.json();
           localFilesCache = d.files || [];
+          localLastLoadedAt = Date.now();
         }
       }
+      if (myMatch !== largeMatchEpoch) return;
       const match = localFilesCache.find(x => x.name === f.name && x.bytes === f.size)
         || localFilesCache.find(x => x.bytes === f.size && x.name.toLowerCase().endsWith(f.name.slice(-4).toLowerCase()));
       if (match) {
@@ -3260,7 +3685,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             localSelect.value = String(idx);
             localSelect.dispatchEvent(new Event("change"));
           } else {
-            await loadLocalFiles();
+            await loadLocalFiles(true, false);
             const idx2 = filteredLocalFiles.findIndex(x => x.path === match.path);
             if (idx2 >= 0) {
               localSelect.value = String(idx2);
@@ -3274,6 +3699,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> الأسرع اختياره من تبويب <b>⚡ مباشر من الجهاز</b> (0 ثانية نقل!). إن لم يكن موجوداً هناك، سيُرفع تلقائياً بشرائح ذكية 8MB مع إعادة محاولة.`;
       }
     } catch (_) {
+      if (myMatch !== largeMatchEpoch) return;
       largeFileBanner.innerHTML =
         `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> يُفضّل استخدام تبويب <b>⚡ مباشر من الجهاز</b>.`;
     }
@@ -3512,10 +3938,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   });
 
   function startNewTask() {
-    if (activeJobId || activeUploadId || activeXhr) {
+    if (activeJobId || activeUploadId || activeXhr || isBusyStarting) {
       showToast("توجد عملية جارية حالياً — اضغط إلغاء العملية أولاً.", true);
       return;
     }
+    probeEpoch++;
+    largeMatchEpoch++;
+    if (probeAbortCtrl) { try { probeAbortCtrl.abort(); } catch (_) {} probeAbortCtrl = null; }
     resetRunningUi("");
     selectedFiles = [];
     localMergeItems = [];
@@ -3558,16 +3987,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   updateVisibility();
 
-  function resetRunningUi(errMsg) {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  function resetRunningUi(errMsg, isCancelMsg = false) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    pollInFlight = false;
+    abortPendingRetry();
+    if (activeAbortCtrl) {
+      try { activeAbortCtrl.abort(); } catch (_) {}
+      activeAbortCtrl = null;
+    }
+    if (activeXhr) {
+      const x = activeXhr;
+      activeXhr = null;
+      try { x.abort(); } catch (_) {}
+    }
     activeJobId = null;
-    activeXhr = null;
+    activeUploadId = null;
+    activeUploadIsMerge = false;
+    isBusyStarting = false;
     pollErrors = 0;
     localStorage.removeItem("af_active_job");
     document.getElementById("runBtn").disabled = false;
     document.getElementById("cancelBtn").disabled = false;
     document.getElementById("progWrap").style.display = "none";
     document.getElementById("progLive").textContent = "";
+    document.getElementById("progPct").textContent = "0%";
+    document.getElementById("barFill").style.width = "0%";
     if (errMsg) {
       statusBox.className = "status err";
       statusBox.innerHTML =
@@ -3575,65 +4019,83 @@ HTML_PAGE = r"""<!DOCTYPE html>
         `<div class="action-btns"><button type="button" class="new-task-btn" id="errNewTaskBtn">🆕 مهمة جديدة</button></div>`;
       const nb = document.getElementById("errNewTaskBtn");
       if (nb) nb.addEventListener("click", startNewTask);
+      if (isCancelMsg) showToast("🛑 تم الإلغاء — الصفحة جاهزة الآن!");
     }
   }
 
-  document.getElementById("cancelBtn").addEventListener("click", async () => {
-    document.getElementById("cancelBtn").disabled = true;
-    document.getElementById("progMsg").textContent = "🛑 جاري إيقاف العملية فوراً...";
+  document.getElementById("cancelBtn").addEventListener("click", () => {
+    // إلغاء فوري في 0ms: لا ننتظر السيرفر أبداً لتنشيط الصفحة!
+    const uid = activeUploadId;
+    const isMergeUp = activeUploadIsMerge;
+    const jid = activeJobId;
     uploadCancelled = true;
-    if (activeXhr) {
-      try { activeXhr.abort(); } catch (_) {}
-      activeXhr = null;
+    taskEpoch++; // يُبطل أي استجابة قديمة معلقة فوراً
+
+    if (uid) {
+      fireCancelCleanup(isMergeUp ? `/api/jobs/${uid}/abort` : `/api/jobs/${uid}/upload-abort`);
     }
-    if (activeUploadId) {
-      const uid = activeUploadId;
-      activeUploadId = null;
-      try { await apiFetch(`/api/jobs/${uid}/upload-abort`, { method: "POST" }); } catch (_) {}
-      resetRunningUi("🛑 تم إلغاء الرفع وتنظيف الملف المؤقت فوراً.");
-      return;
+    if (jid) {
+      fireCancelCleanup(`/api/jobs/${jid}/cancel`);
     }
-    if (activeJobId) {
-      const jid = activeJobId;
-      try { await apiFetch(`/api/jobs/${jid}/cancel`, { method: "POST" }); } catch (_) {}
-      resetRunningUi("🛑 تم إيقاف العملية وإغلاق المحرك فوراً.");
-      loadHistory();
-    } else {
-      resetRunningUi("🛑 تم الإلغاء.");
-    }
+    const msg = uid
+      ? "🛑 تم إلغاء الرفع فوراً — الصفحة جاهزة الآن."
+      : jid
+        ? "🛑 تم إيقاف العملية فوراً — الصفحة جاهزة لمهمة جديدة."
+        : "🛑 تم الإلغاء — الصفحة جاهزة الآن.";
+    resetRunningUi(msg, true);
+    if (jid) setTimeout(loadHistory, 350);
   });
 
-  function uploadBlobOnce(url, blob, headers, timeoutMs, onProgress) {
+  function uploadBlobOnce(url, blob, headers, timeoutMs, onProgress, epoch) {
     return new Promise((resolve, reject) => {
+      if (uploadCancelled || (epoch !== undefined && epoch !== taskEpoch)) {
+        reject(new Error("ABORTED"));
+        return;
+      }
       const xhr = new XMLHttpRequest();
       activeXhr = xhr;
+      let settled = false;
+      const done = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        if (activeXhr === xhr) activeXhr = null;
+        fn(arg);
+      };
       xhr.timeout = timeoutMs;
       xhr.open("POST", url, true);
       xhr.setRequestHeader("X-AF-Token", AF_TOKEN);
       Object.entries(headers || {}).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-      if (onProgress) xhr.upload.onprogress = onProgress;
+      if (onProgress) {
+        xhr.upload.onprogress = e => {
+          if (uploadCancelled || (epoch !== undefined && epoch !== taskEpoch)) return;
+          onProgress(e);
+        };
+      }
       xhr.onload = () => {
-        activeXhr = null;
+        if (uploadCancelled || (epoch !== undefined && epoch !== taskEpoch)) {
+          done(reject, new Error("ABORTED"));
+          return;
+        }
         try {
           const data = JSON.parse(xhr.responseText || "{}");
-          if (xhr.status >= 200 && xhr.status < 300 && data.ok) resolve(data);
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) done(resolve, data);
           else {
             const err = new Error(data.error || `HTTP ${xhr.status}`);
             err.noRetry = (xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429);
-            reject(err);
+            done(reject, err);
           }
         } catch (_) {
-          reject(new Error("استجابة غير صالحة من السيرفر."));
+          done(reject, new Error("استجابة غير صالحة من السيرفر."));
         }
       };
-      xhr.onerror = () => { activeXhr = null; reject(new Error("انقطع الاتصال بالسيرفر المحلي.")); };
-      xhr.ontimeout = () => { activeXhr = null; reject(new Error("TIMEOUT")); };
-      xhr.onabort = () => { activeXhr = null; reject(new Error("ABORTED")); };
+      xhr.onerror = () => done(reject, new Error("انقطع الاتصال بالسيرفر المحلي."));
+      xhr.ontimeout = () => done(reject, new Error("TIMEOUT"));
+      xhr.onabort = () => done(reject, new Error("ABORTED"));
       xhr.send(blob);
     });
   }
 
-  function uploadFileWithProgress(url, file, headers, labelPrefix) {
+  function uploadFileWithProgress(url, file, headers, labelPrefix, epoch) {
     return uploadBlobOnce(url, file, headers, 0, e => {
       if (e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100);
@@ -3642,34 +4104,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("barFill").style.width = `${pct}%`;
         document.getElementById("progLive").textContent = `تم نقل ${fmtSize(e.loaded)} من ${fmtSize(e.total)}`;
       }
-    });
+    }, epoch);
   }
 
-  async function uploadFileChunked(file, cfg, labelPrefix) {
+  async function uploadFileChunked(file, cfg, labelPrefix, epoch, signal) {
     const SLICE_SIZE = 8 * 1024 * 1024;
-    uploadCancelled = false;
     const initRes = await apiFetch("/api/jobs/upload-init", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ orig_name: file.name, total_size: file.size, cfg }),
+      signal,
     });
     const initData = await initRes.json();
+    if (epoch !== taskEpoch || uploadCancelled) {
+      if (initData && initData.job_id) fireCancelCleanup(`/api/jobs/${initData.job_id}/upload-abort`);
+      throw new Error("ABORTED");
+    }
     if (!initRes.ok || !initData.ok) throw new Error(initData.error || "فشل تهيئة الرفع المجزّأ.");
     const jobId = initData.job_id;
     activeUploadId = jobId;
+    activeUploadIsMerge = false;
     const total = file.size;
     const startTs = performance.now();
     let confirmed = 0;
 
     try {
       while (confirmed < total) {
-        if (uploadCancelled) throw new Error("ABORTED");
+        if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
         const end = Math.min(total, confirmed + SLICE_SIZE);
         const slice = file.slice(confirmed, end);
         let chunkOk = false;
         let lastErr = null;
         for (let attempt = 1; attempt <= 4; attempt++) {
-          if (uploadCancelled) throw new Error("ABORTED");
+          if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
           try {
             await uploadBlobOnce(
               `/api/jobs/${jobId}/chunk`,
@@ -3691,17 +4158,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
                   document.getElementById("progLive").textContent =
                     `تم نقل ${fmtSize(cur)} من ${fmtSize(total)} • ${(speedBps / (1024 * 1024)).toFixed(1)} MB/s${etaTxt}${retryTxt}`;
                 }
-              }
+              },
+              epoch
             );
             chunkOk = true;
             break;
           } catch (err) {
             lastErr = err;
-            if (err.message === "ABORTED" || err.noRetry || uploadCancelled) throw err;
+            if (err.message === "ABORTED" || err.noRetry || uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
             document.getElementById("progMsg").textContent = `⏳ إعادة إرسال الشريحة (${attempt}/4)...`;
-            await new Promise(r => setTimeout(r, 400 * attempt));
+            await abortableSleep(400 * attempt, epoch);
           }
         }
+        if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
         if (!chunkOk) throw (lastErr || new Error("توقف الرفع بعد 4 محاولات."));
         confirmed = end;
         const pct = Math.round((confirmed / total) * 100);
@@ -3709,17 +4178,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("barFill").style.width = `${pct}%`;
       }
 
-      if (uploadCancelled) throw new Error("ABORTED");
+      if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
       document.getElementById("progMsg").textContent = "⏳ اكتمل النقل — جاري بدء المعالجة...";
-      const finRes = await apiFetch(`/api/jobs/${jobId}/upload-finish`, { method: "POST" });
+      const finRes = await apiFetch(`/api/jobs/${jobId}/upload-finish`, { method: "POST", signal });
       const finData = await finRes.json();
+      if (epoch !== taskEpoch || uploadCancelled) {
+        fireCancelCleanup(`/api/jobs/${jobId}/cancel`);
+        throw new Error("ABORTED");
+      }
       if (!finRes.ok || !finData.ok) throw new Error(finData.error || "فشل بدء المهمة بعد الرفع.");
-      activeUploadId = null;
+      if (activeUploadId === jobId) activeUploadId = null;
       return finData;
     } catch (e) {
       if (activeUploadId === jobId) {
         activeUploadId = null;
-        try { await apiFetch(`/api/jobs/${jobId}/upload-abort`, { method: "POST" }); } catch (_) {}
+        activeUploadIsMerge = false;
+        fireCancelCleanup(`/api/jobs/${jobId}/upload-abort`);
+      } else if (e && (e.name === "AbortError" || e.message === "ABORTED")) {
+        fireCancelCleanup(`/api/jobs/${jobId}/upload-abort`);
       }
       throw e;
     }
@@ -3890,19 +4366,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
   loadHistory();
 
   function startPolling(jobId) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    const myEpoch = ++taskEpoch;
     activeJobId = jobId;
+    activeUploadId = null;
+    activeUploadIsMerge = false;
+    isBusyStarting = false;
+    uploadCancelled = false;
     pollErrors = 0;
+    pollInFlight = false;
     localStorage.setItem("af_active_job", jobId);
     document.getElementById("runBtn").disabled = true;
+    document.getElementById("cancelBtn").disabled = false;
     document.getElementById("progWrap").style.display = "block";
 
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(async () => {
+    const scheduleNext = (delayMs) => {
+      if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
+      pollTimer = setTimeout(pollOnce, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (myEpoch !== taskEpoch || activeJobId !== jobId || pollInFlight) return;
+      pollInFlight = true;
+      const ctrl = new AbortController();
+      const timeoutId = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 4500);
       try {
-        const r = await apiFetch(`/api/jobs/${jobId}?t=${Date.now()}`);
+        const r = await apiFetch(`/api/jobs/${jobId}?t=${Date.now()}`, { signal: ctrl.signal });
+        if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
         if (r.status === 404) { resetRunningUi(""); return; }
         if (r.status === 403) { resetRunningUi("⚠️ انتهت الجلسة — أعد تحميل الصفحة (Reload)."); return; }
         const d = await r.json();
+        if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
         pollErrors = 0;
         document.getElementById("progMsg").textContent = d.message || "جاري المعالجة...";
         document.getElementById("progPct").textContent = `${d.progress}%`;
@@ -3917,16 +4411,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (d.status === "done") {
           resetRunningUi("");
           renderJobResult(d);
-        } else if (d.status === "error" || d.status === "cancelled") {
-          resetRunningUi((d.status === "cancelled" ? "🛑 " : "❌ ") + (d.error || d.message));
+          return;
         }
+        if (d.status === "error" || d.status === "cancelled") {
+          resetRunningUi((d.status === "cancelled" ? "🛑 " : "❌ ") + (d.error || d.message), d.status === "cancelled");
+          return;
+        }
+        scheduleNext(500);
       } catch (_) {
+        if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
         pollErrors++;
         if (pollErrors >= 8) {
           resetRunningUi("❌ انقطع الاتصال بسيرفر Termux. تأكد أنه ما زال يعمل في الخلفية.");
+          return;
         }
+        scheduleNext(800);
+      } finally {
+        clearTimeout(timeoutId);
+        pollInFlight = false;
       }
-    }, 500);
+    };
+
+    pollOnce();
   }
 
   const savedJob = localStorage.getItem("af_active_job");
@@ -4000,6 +4506,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function startJob() {
+    if (isBusyStarting || activeJobId || activeUploadId || activeXhr) {
+      showToast("توجد عملية جارية حالياً — اضغط إلغاء العملية أولاً.", true);
+      return;
+    }
     const progWrap = document.getElementById("progWrap");
     const runBtn = document.getElementById("runBtn");
     statusBox.className = "status";
@@ -4012,7 +4522,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
           resetRunningUi("أضف ملفين على الأقل لقائمة الدمج باستخدام زر ➕.");
           return;
         }
+        const myEpoch = ++taskEpoch;
+        uploadCancelled = false;
+        isBusyStarting = true;
+        activeAbortCtrl = new AbortController();
         runBtn.disabled = true;
+        document.getElementById("cancelBtn").disabled = false;
         progWrap.style.display = "block";
         document.getElementById("progMsg").textContent = "⚡ جاري بدء الدمج المباشر من الجهاز...";
         try {
@@ -4020,11 +4535,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ local_paths: localMergeItems.map(x => x.path), cfg }),
+            signal: activeAbortCtrl.signal,
           });
           const data = await res.json();
+          if (myEpoch !== taskEpoch || uploadCancelled) {
+            if (data && data.job_id) fireCancelCleanup(`/api/jobs/${data.job_id}/cancel`);
+            return;
+          }
           if (!res.ok || !data.ok) throw new Error(data.error || "تعذر بدء الدمج.");
           startPolling(data.job_id);
         } catch (e) {
+          if (myEpoch !== taskEpoch || uploadCancelled || e.name === "AbortError") return;
           resetRunningUi("❌ " + e.message);
         }
         return;
@@ -4034,7 +4555,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         resetRunningUi("اختر ملفاً من القائمة المحلية أولاً.");
         return;
       }
+      const myEpoch = ++taskEpoch;
+      uploadCancelled = false;
+      isBusyStarting = true;
+      activeAbortCtrl = new AbortController();
       runBtn.disabled = true;
+      document.getElementById("cancelBtn").disabled = false;
       progWrap.style.display = "block";
       document.getElementById("progMsg").textContent = "⚡ جاري بدء المعالجة المباشرة...";
       try {
@@ -4042,11 +4568,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ local_path: filteredLocalFiles[idx].path, cfg }),
+          signal: activeAbortCtrl.signal,
         });
         const data = await res.json();
+        if (myEpoch !== taskEpoch || uploadCancelled) {
+          if (data && data.job_id) fireCancelCleanup(`/api/jobs/${data.job_id}/cancel`);
+          return;
+        }
         if (!res.ok || !data.ok) throw new Error(data.error || "تعذر بدء المعالجة المباشرة.");
         startPolling(data.job_id);
       } catch (e) {
+        if (myEpoch !== taskEpoch || uploadCancelled || e.name === "AbortError") return;
         resetRunningUi("❌ " + e.message);
       }
       return;
@@ -4061,12 +4593,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return;
     }
 
+    const myEpoch = ++taskEpoch;
+    uploadCancelled = false;
+    isBusyStarting = true;
+    activeAbortCtrl = new AbortController();
+    const signal = activeAbortCtrl.signal;
     runBtn.disabled = true;
+    document.getElementById("cancelBtn").disabled = false;
     progWrap.style.display = "block";
     document.getElementById("progMsg").textContent = "جاري تجهيز الملف...";
     document.getElementById("progPct").textContent = "0%";
     document.getElementById("barFill").style.width = "2%";
 
+    let mergeJobId = null;
     try {
       let jobId = null;
       if (currentAction === "merge") {
@@ -4074,29 +4613,57 @@ HTML_PAGE = r"""<!DOCTYPE html>
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ orig_name: selectedFiles[0].name, cfg }),
+          signal,
         });
         const initData = await initRes.json();
+        if (myEpoch !== taskEpoch || uploadCancelled) {
+          if (initData && initData.job_id) fireCancelCleanup(`/api/jobs/${initData.job_id}/abort`);
+          return;
+        }
         if (!initData.ok) throw new Error(initData.error || "فشل تهيئة الدمج.");
         jobId = initData.job_id;
+        mergeJobId = jobId;
+        activeUploadId = jobId;
+        activeUploadIsMerge = true;
         for (let i = 0; i < selectedFiles.length; i++) {
+          if (myEpoch !== taskEpoch || uploadCancelled) throw new Error("ABORTED");
           await uploadFileWithProgress(
             `/api/jobs/${jobId}/upload`,
             selectedFiles[i],
             { "X-Filename": encodeURIComponent(selectedFiles[i].name) },
-            `جاري نقل الملف ${i + 1} من ${selectedFiles.length}`
+            `جاري نقل الملف ${i + 1} من ${selectedFiles.length}`,
+            myEpoch
           );
         }
-        const st = await apiFetch(`/api/jobs/${jobId}/start`, { method: "POST" });
+        if (myEpoch !== taskEpoch || uploadCancelled) throw new Error("ABORTED");
+        const st = await apiFetch(`/api/jobs/${jobId}/start`, { method: "POST", signal });
         const stData = await st.json();
+        if (myEpoch !== taskEpoch || uploadCancelled) {
+          fireCancelCleanup(`/api/jobs/${jobId}/cancel`);
+          return;
+        }
         if (!stData.ok) throw new Error(stData.error || "فشل بدء الدمج.");
+        if (activeUploadId === jobId) { activeUploadId = null; activeUploadIsMerge = false; }
       } else {
         releaseAudioPreview();
-        const data = await uploadFileChunked(selectedFiles[0], cfg, "جاري نقل الملف للمحرك");
+        const data = await uploadFileChunked(selectedFiles[0], cfg, "جاري نقل الملف للمحرك", myEpoch, signal);
+        if (myEpoch !== taskEpoch || uploadCancelled) {
+          if (data && data.job_id) fireCancelCleanup(`/api/jobs/${data.job_id}/cancel`);
+          return;
+        }
         jobId = data.job_id;
       }
-      startPolling(jobId);
+      if (myEpoch === taskEpoch && !uploadCancelled) startPolling(jobId);
     } catch (e) {
-      if (e.message !== "ABORTED") resetRunningUi("❌ " + (e.message || "تعذر الاتصال بالسيرفر المحلي."));
+      if (mergeJobId && (myEpoch !== taskEpoch || uploadCancelled || (e && (e.name === "AbortError" || e.message === "ABORTED")))) {
+        fireCancelCleanup(`/api/jobs/${mergeJobId}/abort`);
+      } else if (mergeJobId && activeUploadId === mergeJobId) {
+        activeUploadId = null;
+        activeUploadIsMerge = false;
+        fireCancelCleanup(`/api/jobs/${mergeJobId}/abort`);
+      }
+      if (myEpoch !== taskEpoch || uploadCancelled || (e && (e.message === "ABORTED" || e.name === "AbortError"))) return;
+      resetRunningUi("❌ " + (e.message || "تعذر الاتصال بالسيرفر المحلي."));
     }
   }
 
@@ -4110,6 +4677,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
 
 def guess_audio_mime(name: str) -> str:
@@ -4277,7 +4845,7 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _stream_body_to_file(self, dst: Path) -> tuple[int, str]:
+    def _stream_body_to_file(self, dst: Path, abort_event: threading.Event | None = None) -> tuple[int, str]:
         if self.headers.get("Expect", "").lower() == "100-continue":
             self.send_response_only(100, "Continue")
             self.end_headers()
@@ -4290,6 +4858,8 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 completed = False
                 with open(dst, "wb") as out_f:
                     while True:
+                        if abort_event is not None and abort_event.is_set():
+                            break
                         size_line = self.rfile.readline(128)
                         if not size_line:
                             break
@@ -4305,6 +4875,8 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                             break
                         rem = chunk_len
                         while rem > 0:
+                            if abort_event is not None and abort_event.is_set():
+                                break
                             buf = self.rfile.read(min(STREAM_CHUNK_SIZE, rem))
                             if not buf:
                                 break
@@ -4320,6 +4892,9 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                         if rem != 0:
                             break
                         self.rfile.readline(128)
+                if abort_event is not None and abort_event.is_set():
+                    dst.unlink(missing_ok=True)
+                    return 0, "تم إلغاء الرفع فوراً."
                 if not completed:
                     dst.unlink(missing_ok=True)
                     return 0, "انقطع الرفع قبل اكتمال الملف."
@@ -4336,21 +4911,34 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 return 0, f"المساحة الحرة غير كافية ({format_size(free)} متبقية)."
             with open(dst, "wb", buffering=1024 * 1024) as out_f:
                 while written < length:
+                    if abort_event is not None and abort_event.is_set():
+                        break
                     chunk = self.rfile.read(min(STREAM_CHUNK_SIZE, length - written))
                     if not chunk:
                         break
                     out_f.write(chunk)
                     written += len(chunk)
+            if abort_event is not None and abort_event.is_set():
+                dst.unlink(missing_ok=True)
+                return 0, "تم إلغاء الرفع فوراً."
             if written < length:
                 dst.unlink(missing_ok=True)
                 return 0, "انقطع الرفع قبل اكتمال الملف."
             return written, ""
-        except (BrokenPipeError, ConnectionResetError, ValueError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ValueError, OSError):
             dst.unlink(missing_ok=True)
             return 0, "فشل استقبال الملف."
 
-    def _stream_chunk_to_file(self, dst: Path, offset: int, total_size: int) -> tuple[int, str]:
+    def _stream_chunk_to_file(
+        self,
+        dst: Path,
+        offset: int,
+        total_size: int,
+        abort_event: threading.Event | None = None,
+    ) -> tuple[int, str]:
         """يكتب شريحة محددة عند موضع offset بالضبط (آمن لإعادة المحاولة بدون تكرار البيانات)."""
+        if abort_event is not None and abort_event.is_set():
+            return 0, "تم إلغاء الرفع فوراً."
         try:
             length = int((self.headers.get("Content-Length") or "0").strip())
         except ValueError:
@@ -4368,11 +4956,15 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
             with open(dst, mode, buffering=1024 * 1024) as out_f:
                 out_f.seek(offset)
                 while written < length:
+                    if abort_event is not None and abort_event.is_set():
+                        return 0, "تم إلغاء الرفع فوراً."
                     buf = self.rfile.read(min(STREAM_CHUNK_SIZE, length - written))
                     if not buf:
                         break
                     out_f.write(buf)
                     written += len(buf)
+            if abort_event is not None and abort_event.is_set():
+                return 0, "تم إلغاء الرفع فوراً."
             if written < length:
                 return 0, "انقطعت الشريحة قبل اكتمالها."
             return written, ""
@@ -4451,7 +5043,11 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
         if clean_path == "/api/local-files":
             if not self._check_csrf(require_token=True):
                 return
-            self._send_json({"ok": True, "files": list_local_media_files()})
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            force_ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            payload = get_local_media_files_payload(force_refresh=force_ref)
+            payload["ok"] = True
+            self._send_json(payload)
             return
 
         if clean_path == "/api/jobs":
@@ -4664,6 +5260,7 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                     "ranges": [],
                     "cfg": cfg,
                     "uploading": 0,
+                    "abort_event": threading.Event(),
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -4693,6 +5290,7 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                     "total_size": 0,
                     "next_idx": 0,
                     "uploading": 0,
+                    "abort_event": threading.Event(),
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -4720,20 +5318,27 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                     if not st_up:
                         self._send_json({"ok": False, "error": "جلسة الرفع غير موجودة أو أُلغيت."}, status=404)
                         return
+                    abort_ev = st_up["abort_event"]
+                    if abort_ev.is_set():
+                        self._send_json({"ok": False, "error": "تم إلغاء الرفع فوراً."}, status=400)
+                        return
                     st_up["uploading"] = int(st_up["uploading"]) + 1
                     st_up["updated_at"] = time.time()
                     dst = st_up["dst"]
                     total_sz = int(st_up["total_size"])
                 try:
-                    written, up_err = self._stream_chunk_to_file(dst, offset, total_sz)
+                    written, up_err = self._stream_chunk_to_file(dst, offset, total_sz, abort_event=abort_ev)
                 finally:
                     with STAGED_LOCK:
                         cur = STAGED_UPLOADS.get(job_id)
                         if cur:
                             cur["uploading"] = max(0, int(cur["uploading"]) - 1)
                             cur["updated_at"] = time.time()
-                            if written > 0:
+                            if written > 0 and not abort_ev.is_set():
                                 cur["ranges"].append((offset, offset + written))
+                if abort_ev.is_set():
+                    self._send_json({"ok": False, "error": "تم إلغاء الرفع فوراً."}, status=400)
+                    return
                 if written <= 0:
                     self._send_json({"ok": False, "error": up_err or "فشل حفظ الشريحة."}, status=400)
                     return
@@ -4779,12 +5384,19 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job_id": job_id})
                 return
 
-            if sub == "upload-abort":
+            if sub in ("upload-abort", "abort"):
                 with STAGED_LOCK:
                     st_up = STAGED_UPLOADS.pop(job_id, None)
-                if st_up and isinstance(st_up.get("job_dir"), Path):
-                    shutil.rmtree(st_up["job_dir"], ignore_errors=True)
-                self._send_json({"ok": True})
+                    st_mg = STAGED_MERGES.pop(job_id, None)
+                for st_any in (st_up, st_mg):
+                    if st_any:
+                        ev = st_any.get("abort_event")
+                        if ev is not None:
+                            ev.set()
+                        jd = st_any.get("job_dir")
+                        if isinstance(jd, Path):
+                            shutil.rmtree(jd, ignore_errors=True)
+                self._send_json({"ok": True, "aborted": True})
                 return
 
             if sub == "upload":
@@ -4798,6 +5410,10 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                     if not stage:
                         self._send_json({"ok": False, "error": "جلسة الدمج غير موجودة."}, status=404)
                         return
+                    abort_ev = stage["abort_event"]
+                    if abort_ev.is_set():
+                        self._send_json({"ok": False, "error": "تم إلغاء الرفع فوراً."}, status=400)
+                        return
                     if int(stage["next_idx"]) >= MAX_MERGE_FILES:
                         self._send_json({"ok": False, "error": f"الحد الأقصى للدمج هو {MAX_MERGE_FILES} ملفات."}, status=400)
                         return
@@ -4807,13 +5423,17 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                     stage["updated_at"] = time.time()
                     dst = stage["job_dir"] / f"input_{idx}{safe_ext(fname)}"
                 try:
-                    sz, up_err = self._stream_body_to_file(dst)
+                    sz, up_err = self._stream_body_to_file(dst, abort_event=abort_ev)
                 finally:
                     with STAGED_LOCK:
                         st_cur = STAGED_MERGES.get(job_id)
                         if st_cur:
                             st_cur["uploading"] = max(0, int(st_cur["uploading"]) - 1)
                             st_cur["updated_at"] = time.time()
+                if abort_ev.is_set():
+                    dst.unlink(missing_ok=True)
+                    self._send_json({"ok": False, "error": "تم إلغاء الرفع فوراً."}, status=400)
+                    return
                 if sz <= 0:
                     self._send_json({"ok": False, "error": up_err or "فشل الرفع أو ملف فارغ."}, status=400)
                     return
@@ -4995,6 +5615,7 @@ def main() -> None:
     BOUND_HOST = args.host
     BOUND_PORT = port
     write_instance_file(port)
+    warm_local_files_cache_async()
     if not args.no_wake_lock:
         termux_helper(["termux-wake-lock"])
 
