@@ -68,10 +68,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "6.3"
+APP_VERSION = "6.4"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 INSTANCE_TOKEN = secrets.token_urlsafe(24)
+INSTANCE_ID = uuid.uuid4().hex[:12]
 
 WORK_ROOT = Path(tempfile.gettempdir()) / "audio_factory_pro_jobs"
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1256,6 +1257,8 @@ def run_ffmpeg_with_progress(
 
     try:
         last_speed = 0.0
+        cur_sec_seen = 0.0
+        last_total_bytes = 0
         while True:
             raw_line = proc.stdout.readline()
             if not raw_line:
@@ -1265,24 +1268,21 @@ def run_ffmpeg_with_progress(
                     kill_process_tree(proc)
                     break
             line = raw_line.strip()
+            parsed_sec: float | None = None
             if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 raw_val = line.split("=", 1)[1].strip()
                 if raw_val.isdigit():
-                    cur_sec = int(raw_val) / 1_000_000.0
-                    hms = format_hms(cur_sec)
-                    with job.lock:
-                        job.processed_time = hms
-                        if expected_duration > 0:
-                            pct = min(98.5, (cur_sec / expected_duration) * 100.0)
-                            job.progress = max(job.progress, pct)
-                            rem = max(0.0, expected_duration - cur_sec)
-                            if last_speed > 0.05:
-                                job.eta_sec = round(rem / last_speed, 1)
-                            elif pct > 3.0 and job.started_at > 0:
-                                elapsed = time.time() - job.started_at
-                                job.eta_sec = round(elapsed * ((100.0 - pct) / pct), 1)
-                        else:
-                            job.progress = min(95.0, max(job.progress, 5.0 + ((cur_sec / 60.0) % 90.0)))
+                    parsed_sec = int(raw_val) / 1_000_000.0
+            elif line.startswith("out_time="):
+                raw_ot = line.split("=", 1)[1].strip()
+                if raw_ot and not raw_ot.startswith("-") and raw_ot != "N/A":
+                    ot_sec = parse_time_to_seconds(raw_ot)
+                    if ot_sec is not None and ot_sec >= 0:
+                        parsed_sec = ot_sec
+            elif line.startswith("total_size="):
+                raw_sz = line.split("=", 1)[1].strip()
+                if raw_sz.isdigit():
+                    last_total_bytes = int(raw_sz)
             elif line.startswith("speed="):
                 spd = line.split("=", 1)[1].strip()
                 if spd and spd != "N/A":
@@ -1294,11 +1294,36 @@ def run_ffmpeg_with_progress(
                             pass
                     with job.lock:
                         job.speed_text = spd
+            elif line == "progress=continue":
+                with job.lock:
+                    if job.progress < 3.0:
+                        job.progress = 3.0
+                    if cur_sec_seen <= 0.0 and last_total_bytes > 0 and job.orig_size > 0:
+                        est_pct = min(95.0, max(3.0, (last_total_bytes / max(1, job.orig_size)) * 80.0))
+                        job.progress = max(job.progress, est_pct)
             elif line == "progress=end":
                 with job.lock:
                     job.progress = 99.0
                     job.eta_sec = 0.0
                     job.message = "جاري حفظ الملف النهائي..."
+
+            if parsed_sec is not None and parsed_sec >= 0:
+                cur_sec = parsed_sec
+                cur_sec_seen = max(cur_sec_seen, cur_sec)
+                hms = format_hms(cur_sec)
+                with job.lock:
+                    job.processed_time = hms
+                    if expected_duration > 0:
+                        pct = min(98.5, (cur_sec / expected_duration) * 100.0)
+                        job.progress = max(job.progress, pct)
+                        rem = max(0.0, expected_duration - cur_sec)
+                        if last_speed > 0.05:
+                            job.eta_sec = round(rem / last_speed, 1)
+                        elif pct > 3.0 and job.started_at > 0:
+                            elapsed = time.time() - job.started_at
+                            job.eta_sec = round(elapsed * ((100.0 - pct) / pct), 1)
+                    else:
+                        job.progress = min(95.0, max(job.progress, 5.0 + ((cur_sec / 60.0) % 90.0)))
 
         deadline = time.time() + finalize_timeout
         while proc.poll() is None:
@@ -2460,7 +2485,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="af-token" content="__AF_TOKEN__" />
-<title>مصنع الصوتيات Pro v6.3</title>
+<meta name="af-instance" content="__AF_INSTANCE__" />
+<title>مصنع الصوتيات Pro v6.4</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏭</text></svg>" />
 <style>
   :root {
@@ -2718,7 +2744,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>🏭 مصنع الصوتيات Pro v6.3</h1>
+    <h1>🏭 مصنع الصوتيات Pro v6.4</h1>
     <p>أوفلاين 100% على موبايلك — محصّن، شامل 10 أدوات + فحص وفصول، ومريح تماماً</p>
     <div class="top-bar">
       <span class="pill" id="engineBadge">جاري الفحص...</span>
@@ -3249,6 +3275,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
   const AF_TOKEN = document.querySelector('meta[name="af-token"]')?.content || "";
+  const AF_INSTANCE = document.querySelector('meta[name="af-instance"]')?.content || "";
   let sourceMode = "upload";
   let selectedFiles = [];
   let localMergeItems = [];
@@ -3269,8 +3296,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let taskEpoch = 0;
   let isBusyStarting = false;
   let uploadCancelled = false;
+  let uploadTicker = null;
   let pollTimer = null;
   let pollInFlight = false;
+  let pollNowFn = null;
   let pollErrors = 0;
   let playerUrl = null;
   let toastTimer = null;
@@ -3279,6 +3308,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   let largeMatchEpoch = 0;
   let localFetchInFlight = false;
   let localLastLoadedAt = 0;
+  let autoReloadScheduled = false;
+  let syncInFlight = false;
 
   const fileInput = document.getElementById("fileInput");
   const dropzone = document.getElementById("dropzone");
@@ -3304,6 +3335,62 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {}, { "X-AF-Token": AF_TOKEN });
     return fetch(url, Object.assign({}, opts, { headers }));
+  }
+
+  async function apiFetchWithTimeout(url, opts = {}, timeoutMs = 15000, parentSignal = null) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => { try { ctrl.abort(); } catch (_) {} };
+    if (parentSignal) {
+      if (parentSignal.aborted) { ctrl.abort(); }
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const tid = setTimeout(() => { timedOut = true; try { ctrl.abort(); } catch (_) {} }, timeoutMs);
+    try {
+      return await apiFetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error("انتهت مهلة الاتصال بالسيرفر المحلي — تأكد أن Termux يعمل بالخلفية.");
+        err.isTimeout = true;
+        throw err;
+      }
+      throw e;
+    } finally {
+      clearTimeout(tid);
+      if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  function triggerSafeAutoReload(reasonMsg = "") {
+    if (autoReloadScheduled) return false;
+    const now = Date.now();
+    let last = 0;
+    try { last = parseInt(sessionStorage.getItem("af_last_reload") || "0", 10) || 0; } catch (_) {}
+    if (now - last < 8000) {
+      showToast(reasonMsg || "⚠️ انتهت الجلسة — اضغط تحديث الصفحة (Reload).", true);
+      return false;
+    }
+    autoReloadScheduled = true;
+    try { sessionStorage.setItem("af_last_reload", String(now)); } catch (_) {}
+    showToast(reasonMsg || "🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة تلقائياً...");
+    setTimeout(() => { window.location.reload(); }, 450);
+    return true;
+  }
+
+  function stopUploadTicker() {
+    if (uploadTicker) { clearInterval(uploadTicker); uploadTicker = null; }
+  }
+
+  function startUploadTicker(getTextFn) {
+    stopUploadTicker();
+    const t0 = Date.now();
+    const tick = () => {
+      const sec = Math.floor((Date.now() - t0) / 1000);
+      const txt = getTextFn(sec);
+      if (txt) document.getElementById("progLive").textContent = txt;
+    };
+    tick();
+    uploadTicker = setInterval(tick, 1000);
   }
 
   function fireCancelCleanup(url) {
@@ -3388,23 +3475,76 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
   }
 
-  apiFetch("/api/health").then(r => r.json()).then(d => {
-    document.getElementById("engineBadge").textContent =
-      d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.3"} جاهز` : "⚠️ FFmpeg غير مثبت";
-    if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
-    if (d.export_dir) exportFolderLabel = d.export_dir;
-    if (d.encoders) {
-      const sel = document.getElementById("outFormat");
-      Array.from(sel.options).forEach(opt => {
-        if (d.encoders[opt.value] === false) {
-          opt.disabled = true;
-          opt.textContent += " (غير متاح)";
+  async function syncWithServer(reason = "init") {
+    if (syncInFlight) return;
+    syncInFlight = true;
+    try {
+      const hr = await apiFetchWithTimeout(`/api/health?t=${Date.now()}`, {}, 4000);
+      const d = await hr.json();
+      if (d.instance_id && AF_INSTANCE && d.instance_id !== AF_INSTANCE) {
+        triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك في Termux — جاري تنشيط الصفحة تلقائياً...");
+        return;
+      }
+      document.getElementById("engineBadge").textContent =
+        d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.4"} جاهز` : "⚠️ FFmpeg غير مثبت";
+      if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
+      if (d.export_dir) exportFolderLabel = d.export_dir;
+      if (d.encoders && reason === "init") {
+        const sel = document.getElementById("outFormat");
+        Array.from(sel.options).forEach(opt => {
+          if (d.encoders[opt.value] === false && !opt.disabled) {
+            opt.disabled = true;
+            opt.textContent += " (غير متاح)";
+          }
+        });
+      }
+
+      // استعادة أي مهمة شغالة على السيرفر تلقائياً حتى لو فُتحت صفحة جديدة أو أُغلقت السابقة!
+      if (!activeUploadId && !activeXhr) {
+        const jr = await apiFetchWithTimeout(`/api/jobs?t=${Date.now()}`, {}, 4500);
+        if (jr.status === 403) {
+          triggerSafeAutoReload("🔄 انتهت الجلسة السابقة — جاري تنشيط الصفحة...");
+          return;
         }
-      });
+        if (jr.ok) {
+          const jd = await jr.json();
+          const jobs = jd.jobs || [];
+          const running = jobs.find(j => j.status === "queued" || j.status === "running");
+          if (running) {
+            if (activeJobId !== running.job_id) {
+              startPolling(running.job_id);
+              showToast("🔄 تم استئناف متابعة المهمة الجارية تلقائياً!");
+            } else if (pollNowFn && (reason === "visible" || reason === "pageshow" || reason === "online")) {
+              pollErrors = 0;
+              pollNowFn();
+            }
+          } else if (reason === "conflict" && activeJobId === null) {
+            showToast("المهمة السابقة انتهت للتو — يمكنك البدء الآن.");
+          }
+        }
+      }
+    } catch (_) {
+      document.getElementById("engineBadge").textContent = "⚠️ تعذر الاتصال بالمحرك";
+    } finally {
+      syncInFlight = false;
     }
-  }).catch(() => {
-    document.getElementById("engineBadge").textContent = "⚠️ تعذر الاتصال بالمحرك";
+  }
+
+  syncWithServer("init");
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      pollErrors = 0;
+      syncWithServer("visible");
+    }
   });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev.persisted) {
+      triggerSafeAutoReload("🔄 جاري تحديث الجلسة بعد الرجوع للصفحة...");
+      return;
+    }
+    syncWithServer("pageshow");
+  });
+  window.addEventListener("online", () => syncWithServer("online"));
 
   function renderProbeInfo(info) {
     probeBadges.innerHTML = "";
@@ -3508,8 +3648,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const url = forceRefresh ? `/api/local-files?refresh=1&t=${Date.now()}` : `/api/local-files?t=${Date.now()}`;
       const r = await apiFetch(url);
       if (r.status === 403) {
-        if (!localFilesCache.length) localSelect.innerHTML = `<option value="">⚠️ أُعيد تشغيل السيرفر — حدّث الصفحة</option>`;
-        if (!silent) showToast("أُعيد تشغيل السيرفر — اضغط تحديث الصفحة (Reload)", true);
+        if (!localFilesCache.length) localSelect.innerHTML = `<option value="">⚠️ أُعيد تشغيل السيرفر — جاري التحديث...</option>`;
+        const ct = (r.headers.get("content-type") || "").toLowerCase();
+        if (!silent && ct.includes("json")) triggerSafeAutoReload("🔄 أُعيد تشغيل السيرفر — جاري تنشيط الصفحة...");
+        else if (!silent) showToast("أُعيد تشغيل السيرفر — اضغط تحديث الصفحة (Reload)", true);
         return;
       }
       if (!r.ok) throw new Error("HTTP " + r.status);
@@ -3696,7 +3838,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         });
       } else {
         largeFileBanner.innerHTML =
-          `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> الأسرع اختياره من تبويب <b>⚡ مباشر من الجهاز</b> (0 ثانية نقل!). إن لم يكن موجوداً هناك، سيُرفع تلقائياً بشرائح ذكية 8MB مع إعادة محاولة.`;
+          `💡 <b>الملف كبير (${escHtml(fmtSize(f.size))}).</b> الأسرع اختياره من تبويب <b>⚡ مباشر من الجهاز</b> (0 ثانية نقل!). إن لم يكن موجوداً هناك، سيُرفع تلقائياً بشرائح ذكية 4MB مع إعادة محاولة.`;
       }
     } catch (_) {
       if (myMatch !== largeMatchEpoch) return;
@@ -3916,6 +4058,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("channelMode").value = "auto";
     document.getElementById("sampleRate").value = "0";
     document.getElementById("mp3Mode").value = "cbr";
+    document.getElementById("mp3VbrQ").value = "5";
+    document.getElementById("opusApp").value = "voip";
+    document.getElementById("wavDepth").value = "s16le";
+    document.getElementById("flacLevel").value = "5";
+    document.getElementById("loudnormTarget").value = "-16";
     document.getElementById("vbrQWrap").classList.add("hidden");
     document.getElementById("denoiseNr").value = "0";
     document.getElementById("nrVal").textContent = "0";
@@ -3990,6 +4137,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   function resetRunningUi(errMsg, isCancelMsg = false) {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     pollInFlight = false;
+    pollNowFn = null;
+    stopUploadTicker();
     abortPendingRetry();
     if (activeAbortCtrl) {
       try { activeAbortCtrl.abort(); } catch (_) {}
@@ -4108,17 +4257,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   async function uploadFileChunked(file, cfg, labelPrefix, epoch, signal) {
-    const SLICE_SIZE = 8 * 1024 * 1024;
-    const initRes = await apiFetch("/api/jobs/upload-init", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orig_name: file.name, total_size: file.size, cfg }),
-      signal,
-    });
-    const initData = await initRes.json();
+    const SLICE_SIZE = 4 * 1024 * 1024;
+    let sawProgress = false;
+    startUploadTicker(sec => sawProgress ? "" : `⏳ جاري تهيئة النقل (${sec}ث)...`);
+    const initRes = await apiFetchWithTimeout(
+      "/api/jobs/upload-init",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orig_name: file.name, total_size: file.size, cfg }),
+      },
+      15000,
+      signal
+    );
+    if (initRes.status === 403) {
+      triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+      throw new Error("ABORTED");
+    }
+    const initData = await initRes.json().catch(() => ({}));
     if (epoch !== taskEpoch || uploadCancelled) {
       if (initData && initData.job_id) fireCancelCleanup(`/api/jobs/${initData.job_id}/upload-abort`);
       throw new Error("ABORTED");
+    }
+    if (initRes.status === 409) {
+      syncWithServer("conflict");
+      throw new Error(initData.error || "توجد عملية قيد التنفيذ حالياً — تم الانتقال لمتابعتها.");
     }
     if (!initRes.ok || !initData.ok) throw new Error(initData.error || "فشل تهيئة الرفع المجزّأ.");
     const jobId = initData.job_id;
@@ -4137,6 +4300,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         let lastErr = null;
         for (let attempt = 1; attempt <= 4; attempt++) {
           if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
+          let chunkProgressed = false;
+          if (!sawProgress) {
+            document.getElementById("progMsg").textContent = `${labelPrefix} (شريحة 4MB)...`;
+            document.getElementById("progPct").textContent = `${Math.max(1, Math.floor((confirmed / total) * 100))}%`;
+            document.getElementById("barFill").style.width = `${Math.max(2, Math.floor((confirmed / total) * 100))}%`;
+          }
+          startUploadTicker(sec => chunkProgressed ? "" : `⏳ جاري قراءة ونقل الشريحة (${fmtSize(confirmed)} / ${fmtSize(total)}) • ${sec}ث${attempt > 1 ? ` • محاولة ${attempt}/4` : ""}`);
           try {
             await uploadBlobOnce(
               `/api/jobs/${jobId}/chunk`,
@@ -4144,13 +4314,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
               { "X-Offset": String(confirmed), "Content-Type": "application/octet-stream" },
               35000,
               e => {
-                if (e.lengthComputable) {
+                if (e.lengthComputable && e.loaded > 0) {
+                  sawProgress = true;
+                  chunkProgressed = true;
                   const cur = Math.min(total, confirmed + Math.min(e.loaded, end - confirmed));
-                  const pct = Math.min(99, Math.floor((cur / total) * 100));
+                  const pct = Math.min(99, Math.max(1, Math.floor((cur / total) * 100)));
                   const dt = Math.max(0.25, (performance.now() - startTs) / 1000);
                   const speedBps = cur / dt;
                   const eta = speedBps > 1000 ? (total - cur) / speedBps : 0;
-                  document.getElementById("progMsg").textContent = `${labelPrefix} (شريحة 8MB)...`;
+                  document.getElementById("progMsg").textContent = `${labelPrefix} (شريحة 4MB)...`;
                   document.getElementById("progPct").textContent = `${pct}%`;
                   document.getElementById("barFill").style.width = `${pct}%`;
                   const retryTxt = attempt > 1 ? ` • محاولة ${attempt}/4` : "";
@@ -4173,15 +4345,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
         if (!chunkOk) throw (lastErr || new Error("توقف الرفع بعد 4 محاولات."));
         confirmed = end;
-        const pct = Math.round((confirmed / total) * 100);
+        sawProgress = true;
+        const pct = Math.max(1, Math.round((confirmed / total) * 100));
+        const dt = Math.max(0.25, (performance.now() - startTs) / 1000);
+        const speedBps = confirmed / dt;
+        const eta = speedBps > 1000 ? (total - confirmed) / speedBps : 0;
         document.getElementById("progPct").textContent = `${pct}%`;
         document.getElementById("barFill").style.width = `${pct}%`;
+        document.getElementById("progLive").textContent =
+          `تم نقل ${fmtSize(confirmed)} من ${fmtSize(total)} • ${(speedBps / (1024 * 1024)).toFixed(1)} MB/s${eta > 0 ? ` • المتبقي ≈ ${fmtSec(eta)}` : ""}`;
       }
 
       if (uploadCancelled || epoch !== taskEpoch) throw new Error("ABORTED");
+      stopUploadTicker();
       document.getElementById("progMsg").textContent = "⏳ اكتمل النقل — جاري بدء المعالجة...";
-      const finRes = await apiFetch(`/api/jobs/${jobId}/upload-finish`, { method: "POST", signal });
-      const finData = await finRes.json();
+      const finRes = await apiFetchWithTimeout(`/api/jobs/${jobId}/upload-finish`, { method: "POST" }, 20000, signal);
+      if (finRes.status === 403) {
+        triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+        throw new Error("ABORTED");
+      }
+      const finData = await finRes.json().catch(() => ({}));
       if (epoch !== taskEpoch || uploadCancelled) {
         fireCancelCleanup(`/api/jobs/${jobId}/cancel`);
         throw new Error("ABORTED");
@@ -4190,6 +4373,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (activeUploadId === jobId) activeUploadId = null;
       return finData;
     } catch (e) {
+      stopUploadTicker();
       if (activeUploadId === jobId) {
         activeUploadId = null;
         activeUploadIsMerge = false;
@@ -4206,8 +4390,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     btnEl.textContent = "⏳ جاري الحفظ في مجلد الجهاز...";
     try {
       const r = await apiFetch(`/api/jobs/${jobId}/save-local`, { method: "POST" });
+      if (r.status === 403) {
+        triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+        return;
+      }
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || "تعذر الحفظ المباشر.");
+      localLastLoadedAt = 0;
       btnEl.textContent = `✅ تم الحفظ في: ${d.saved_path}`;
       showToast("✅ تم حفظ الملف بنجاح على الجهاز!");
     } catch (e) {
@@ -4296,6 +4485,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   async function loadHistory() {
     try {
       const r = await apiFetch("/api/jobs");
+      if (r.status === 403) {
+        triggerSafeAutoReload("🔄 انتهت الجلسة السابقة — جاري تنشيط الصفحة...");
+        return;
+      }
       if (!r.ok) return;
       const d = await r.json();
       const list = (d.jobs || []).filter(j => j.status === "done");
@@ -4367,6 +4560,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   function startPolling(jobId) {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    stopUploadTicker();
     const myEpoch = ++taskEpoch;
     activeJobId = jobId;
     activeUploadId = null;
@@ -4379,6 +4573,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("runBtn").disabled = true;
     document.getElementById("cancelBtn").disabled = false;
     document.getElementById("progWrap").style.display = "block";
+    if (document.getElementById("progPct").textContent === "0%") {
+      document.getElementById("progPct").textContent = "1%";
+      document.getElementById("barFill").style.width = "2%";
+    }
 
     const scheduleNext = (delayMs) => {
       if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
@@ -4394,7 +4592,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const r = await apiFetch(`/api/jobs/${jobId}?t=${Date.now()}`, { signal: ctrl.signal });
         if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
         if (r.status === 404) { resetRunningUi(""); return; }
-        if (r.status === 403) { resetRunningUi("⚠️ انتهت الجلسة — أعد تحميل الصفحة (Reload)."); return; }
+        if (r.status === 403) {
+          triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة تلقائياً...");
+          resetRunningUi("⚠️ انتهت الجلسة — جاري إعادة تحميل الصفحة...");
+          return;
+        }
         const d = await r.json();
         if (myEpoch !== taskEpoch || activeJobId !== jobId) return;
         pollErrors = 0;
@@ -4432,6 +4634,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     };
 
+    pollNowFn = () => {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      pollOnce();
+    };
     pollOnce();
   }
 
@@ -4530,16 +4736,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("cancelBtn").disabled = false;
         progWrap.style.display = "block";
         document.getElementById("progMsg").textContent = "⚡ جاري بدء الدمج المباشر من الجهاز...";
+        document.getElementById("progPct").textContent = "1%";
+        document.getElementById("barFill").style.width = "2%";
+        startUploadTicker(sec => `⏳ جاري تجهيز المحرك... (${sec}ث)`);
         try {
-          const res = await apiFetch("/api/jobs/local-merge", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ local_paths: localMergeItems.map(x => x.path), cfg }),
-            signal: activeAbortCtrl.signal,
-          });
-          const data = await res.json();
+          const res = await apiFetchWithTimeout(
+            "/api/jobs/local-merge",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ local_paths: localMergeItems.map(x => x.path), cfg }),
+            },
+            15000,
+            activeAbortCtrl.signal
+          );
+          if (res.status === 403) {
+            triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
           if (myEpoch !== taskEpoch || uploadCancelled) {
             if (data && data.job_id) fireCancelCleanup(`/api/jobs/${data.job_id}/cancel`);
+            return;
+          }
+          if (res.status === 409) {
+            resetRunningUi(data.error || "توجد عملية قيد التنفيذ حالياً.");
+            syncWithServer("conflict");
             return;
           }
           if (!res.ok || !data.ok) throw new Error(data.error || "تعذر بدء الدمج.");
@@ -4563,16 +4785,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById("cancelBtn").disabled = false;
       progWrap.style.display = "block";
       document.getElementById("progMsg").textContent = "⚡ جاري بدء المعالجة المباشرة...";
+      document.getElementById("progPct").textContent = "1%";
+      document.getElementById("barFill").style.width = "2%";
+      startUploadTicker(sec => `⏳ جاري تجهيز المحرك... (${sec}ث)`);
       try {
-        const res = await apiFetch("/api/jobs/local", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ local_path: filteredLocalFiles[idx].path, cfg }),
-          signal: activeAbortCtrl.signal,
-        });
-        const data = await res.json();
+        const res = await apiFetchWithTimeout(
+          "/api/jobs/local",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ local_path: filteredLocalFiles[idx].path, cfg }),
+          },
+          15000,
+          activeAbortCtrl.signal
+        );
+        if (res.status === 403) {
+          triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
         if (myEpoch !== taskEpoch || uploadCancelled) {
           if (data && data.job_id) fireCancelCleanup(`/api/jobs/${data.job_id}/cancel`);
+          return;
+        }
+        if (res.status === 409) {
+          resetRunningUi(data.error || "توجد عملية قيد التنفيذ حالياً.");
+          syncWithServer("conflict");
           return;
         }
         if (!res.ok || !data.ok) throw new Error(data.error || "تعذر بدء المعالجة المباشرة.");
@@ -4602,22 +4840,36 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("cancelBtn").disabled = false;
     progWrap.style.display = "block";
     document.getElementById("progMsg").textContent = "جاري تجهيز الملف...";
-    document.getElementById("progPct").textContent = "0%";
+    document.getElementById("progPct").textContent = "1%";
     document.getElementById("barFill").style.width = "2%";
 
     let mergeJobId = null;
     try {
       let jobId = null;
       if (currentAction === "merge") {
-        const initRes = await apiFetch("/api/jobs/init", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ orig_name: selectedFiles[0].name, cfg }),
-          signal,
-        });
-        const initData = await initRes.json();
+        startUploadTicker(sec => `⏳ جاري تهيئة الدمج... (${sec}ث)`);
+        const initRes = await apiFetchWithTimeout(
+          "/api/jobs/init",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ orig_name: selectedFiles[0].name, cfg }),
+          },
+          15000,
+          signal
+        );
+        if (initRes.status === 403) {
+          triggerSafeAutoReload("🔄 أُعيد تشغيل المحرك — جاري تنشيط الصفحة...");
+          return;
+        }
+        const initData = await initRes.json().catch(() => ({}));
         if (myEpoch !== taskEpoch || uploadCancelled) {
           if (initData && initData.job_id) fireCancelCleanup(`/api/jobs/${initData.job_id}/abort`);
+          return;
+        }
+        if (initRes.status === 409) {
+          resetRunningUi(initData.error || "توجد عملية قيد التنفيذ حالياً.");
+          syncWithServer("conflict");
           return;
         }
         if (!initData.ok) throw new Error(initData.error || "فشل تهيئة الدمج.");
@@ -4625,6 +4877,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         mergeJobId = jobId;
         activeUploadId = jobId;
         activeUploadIsMerge = true;
+        stopUploadTicker();
         for (let i = 0; i < selectedFiles.length; i++) {
           if (myEpoch !== taskEpoch || uploadCancelled) throw new Error("ABORTED");
           await uploadFileWithProgress(
@@ -4636,8 +4889,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           );
         }
         if (myEpoch !== taskEpoch || uploadCancelled) throw new Error("ABORTED");
-        const st = await apiFetch(`/api/jobs/${jobId}/start`, { method: "POST", signal });
-        const stData = await st.json();
+        const st = await apiFetchWithTimeout(`/api/jobs/${jobId}/start`, { method: "POST" }, 20000, signal);
+        const stData = await st.json().catch(() => ({}));
         if (myEpoch !== taskEpoch || uploadCancelled) {
           fireCancelCleanup(`/api/jobs/${jobId}/cancel`);
           return;
@@ -4655,6 +4908,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       if (myEpoch === taskEpoch && !uploadCancelled) startPolling(jobId);
     } catch (e) {
+      stopUploadTicker();
       if (mergeJobId && (myEpoch !== taskEpoch || uploadCancelled || (e && (e.name === "AbortError" || e.message === "ABORTED")))) {
         fireCancelCleanup(`/api/jobs/${mergeJobId}/abort`);
       } else if (mergeJobId && activeUploadId === mergeJobId) {
@@ -5005,7 +5259,12 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
         clean_path = self.path.split("?", 1)[0]
 
         if clean_path in ("/", "/index.html"):
-            body = HTML_PAGE.replace("__AF_TOKEN__", INSTANCE_TOKEN).encode("utf-8")
+            body = (
+                HTML_PAGE
+                .replace("__AF_TOKEN__", INSTANCE_TOKEN)
+                .replace("__AF_INSTANCE__", INSTANCE_ID)
+                .encode("utf-8")
+            )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -5030,6 +5289,7 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "app": "audio_factory_pro",
                 "version": APP_VERSION,
+                "instance_id": INSTANCE_ID,
                 "ffmpeg": shutil.which("ffmpeg") is not None,
                 "ffprobe": shutil.which("ffprobe") is not None,
                 "encoders": detect_available_encoders(),
@@ -5133,10 +5393,15 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
             if not local_p:
                 self._send_json({"ok": False, "error": "الملف غير موجود أو خارج مجلدات الوسائط المصرح بها."}, status=400)
                 return
+            try:
+                local_sz = local_p.stat().st_size
+            except OSError:
+                self._send_json({"ok": False, "error": "تعذر الوصول للملف المحلي — ربما نُقل أو حُذف."}, status=400)
+                return
             cfg = body.get("cfg") if isinstance(body.get("cfg"), dict) else {}
             job_id = uuid.uuid4().hex[:12]
             job_dir = WORK_ROOT / job_id
-            job = reserve_job(job_id, job_dir, str(cfg.get("action", "compress")), local_p.name, local_p.stat().st_size)
+            job = reserve_job(job_id, job_dir, str(cfg.get("action", "compress")), local_p.name, local_sz)
             if not job:
                 self._send_json({"ok": False, "error": "توجد عملية قيد التنفيذ حالياً. انتظر انتهاءها أو ألغِها أولاً."}, status=409)
                 return
@@ -5162,15 +5427,20 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": f"الحد الأقصى للدمج هو {MAX_MERGE_FILES} ملفات."}, status=400)
                 return
             resolved_paths: list[Path] = []
+            total_sz = 0
             for rp in raw_paths:
                 vp = validate_local_path(str(rp or ""))
                 if not vp:
                     self._send_json({"ok": False, "error": "أحد الملفات المختارة غير صالح أو خارج المجلدات المصرح بها."}, status=400)
                     return
+                try:
+                    total_sz += vp.stat().st_size
+                except OSError:
+                    self._send_json({"ok": False, "error": "تعذر قراءة أحد الملفات المحلية — ربما نُقل أو حُذف."}, status=400)
+                    return
                 resolved_paths.append(vp)
             cfg = body.get("cfg") if isinstance(body.get("cfg"), dict) else {"action": "merge"}
             cfg["action"] = "merge"
-            total_sz = sum(p.stat().st_size for p in resolved_paths)
             job_id = uuid.uuid4().hex[:12]
             job_dir = WORK_ROOT / job_id
             job = reserve_job(job_id, job_dir, "merge", resolved_paths[0].name, total_sz)
@@ -5526,7 +5796,7 @@ class AudioFactoryProHandler(BaseHTTPRequestHandler):
 
 def write_instance_file(port: int) -> None:
     try:
-        data = json.dumps({"pid": os.getpid(), "port": port, "token": INSTANCE_TOKEN})
+        data = json.dumps({"pid": os.getpid(), "port": port, "token": INSTANCE_TOKEN, "instance_id": INSTANCE_ID})
         fd = os.open(INSTANCE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(data)
