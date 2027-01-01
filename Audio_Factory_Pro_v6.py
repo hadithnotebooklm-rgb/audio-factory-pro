@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "6.4"
+APP_VERSION = "6.5"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 INSTANCE_TOKEN = secrets.token_urlsafe(24)
@@ -137,6 +137,15 @@ FORMAT_META: dict[str, dict[str, Any]] = {
     "aac":  {"encoder": "aac",        "ext": "aac",  "mime": "audio/aac",        "lossless": False, "min_kbps": 24, "max_kbps": 320, "label": "AAC"},
     "flac": {"encoder": "flac",       "ext": "flac", "mime": "audio/flac",       "lossless": True,  "min_kbps": 0,  "max_kbps": 0,   "label": "FLAC (خام مضغوط)"},
     "wav":  {"encoder": "pcm_s16le",  "ext": "wav",  "mime": "audio/wav",        "lossless": True,  "min_kbps": 0,  "max_kbps": 0,   "label": "WAV (خام PCM)"},
+}
+
+# أقل معدل بت آمن لوضوح الكلام العربي عند التفريغ بالذكاء الاصطناعي (Gemini)
+SAFE_SPEECH_MIN_KBPS: dict[str, int] = {
+    "mp3": 32,
+    "m4a": 32,
+    "aac": 32,
+    "ogg": 40,
+    "opus": 24,
 }
 
 LOCAL_SCAN_DIRS: list[tuple[Path, int]] = [
@@ -1093,37 +1102,57 @@ def compute_target_bitrate_kbps(
     target_mb: float,
     manual_bitrate: Any,
     out_fmt: str,
+    warnings_out: list[str] | None = None,
 ) -> tuple[int, bool]:
     meta = FORMAT_META.get(out_fmt, FORMAT_META["mp3"])
     min_kbps = meta["min_kbps"] or 16
     max_kbps = meta["max_kbps"] or 320
+    safe_floor = SAFE_SPEECH_MIN_KBPS.get(out_fmt, min_kbps)
 
     if meta["lossless"]:
         return 0, False
 
     if mode == "manual":
         val = parse_bitrate_kbps(manual_bitrate, 48)
-        return max(min_kbps, min(max_kbps, val)), False
+        clamped = max(min_kbps, min(max_kbps, val))
+        if warnings_out is not None and clamped < safe_floor:
+            warnings_out.append(
+                f"تنبيه: معدل البت المختار ({clamped} kbps {out_fmt.upper()}) منخفض جداً وقد يضعف تفريغ Gemini لبعض الكلمات؛ "
+                f"الأفضل ≥ {safe_floor} kbps أو استخدام صيغة OPUS 24k."
+            )
+        return clamped, False
     if mode == "preset_lecture":
-        return (24 if out_fmt == "opus" else 32), True
+        return (24 if out_fmt == "opus" else max(32, safe_floor)), True
     if mode == "preset_quran":
         return (48 if out_fmt == "opus" else 64), False
     if mode == "preset_whatsapp":
         if duration_sec > 0.5:
             target_bytes = 15.0 * 1024 * 1024 * 0.94
             raw = (target_bytes * 8.0) / duration_sec / 1000.0 * 0.95
-            return max(min_kbps, min(128, int(round(raw)))), raw <= 64
-        return 32, True
+            clamped = max(min_kbps, min(128, int(round(raw))))
+            if warnings_out is not None and clamped < safe_floor:
+                warnings_out.append(
+                    f"تنبيه: لحشر هذه المدة داخل 15MB هبط معدل البت إلى {clamped} kbps — "
+                    f"قد يتأثر وضوح الكلام! الأفضل استخدام OPUS 24k أو تقسيم الملف لأجزاء."
+                )
+            return clamped, clamped <= 64
+        return max(32, safe_floor), True
     if mode == "preset_telegram":
         if duration_sec > 0.5:
             target_bytes = 48.0 * 1024 * 1024 * 0.94
             raw = (target_bytes * 8.0) / duration_sec / 1000.0 * 0.95
-            return max(min_kbps, min(192, int(round(raw)))), raw <= 64
+            clamped = max(min_kbps, min(192, int(round(raw))))
+            if warnings_out is not None and clamped < safe_floor:
+                warnings_out.append(
+                    f"تنبيه: معدل البت الناتج ({clamped} kbps) منخفض جداً لحجم تيليجرام — "
+                    f"الأفضل استخدام OPUS 24k أو تقسيم الملف لأجزاء."
+                )
+            return clamped, clamped <= 64
         return 64, True
 
     if duration_sec <= 0.5:
-        fallback = {"ratio_50": 64, "ratio_25": 32, "ratio_10": 24, "target_mb": 32}
-        return max(min_kbps, fallback.get(mode, 48)), mode in ("ratio_25", "ratio_10")
+        fallback = {"ratio_50": 64, "ratio_25": 48, "ratio_10": safe_floor, "target_mb": 48}
+        return max(safe_floor, fallback.get(mode, 48)), mode in ("ratio_25", "ratio_10")
 
     if mode == "ratio_50":
         target_bytes = orig_size_bytes * 0.50
@@ -1138,7 +1167,21 @@ def compute_target_bitrate_kbps(
 
     raw_kbps = (target_bytes * 8.0) / duration_sec / 1000.0
     adjusted = int(round(raw_kbps * 0.95))
-    clamped = max(min_kbps, min(max_kbps, adjusted))
+    if mode == "target_mb":
+        clamped = max(min_kbps, min(max_kbps, adjusted))
+        if warnings_out is not None and clamped < safe_floor:
+            warnings_out.append(
+                f"تنبيه: الحجم المستهدف أدى لمعدل بت منخفض ({clamped} kbps {out_fmt.upper()}) قد يضيّع بعض الكلمات عند التفريغ بـ Gemini؛ "
+                f"الأفضل اختيار صيغة OPUS أو رفع الحجم المستهدف أو تقسيم الملف."
+            )
+    else:
+        # في أوضاع النسبة التلقائية نحمي وضوح الكلام بحد أدنى آمن لتفريغ الذكاء الاصطناعي
+        clamped = max(safe_floor, min(max_kbps, adjusted))
+        if warnings_out is not None and adjusted < safe_floor:
+            warnings_out.append(
+                f"🛡️ تم رفع معدل البت تلقائياً من {max(min_kbps, adjusted)} kbps إلى {clamped} kbps ({out_fmt.upper()}) "
+                f"لحماية وضوح الكلام ومنع ضياع أي كلمات عند التفريغ بالذكاء الاصطناعي (Gemini)."
+            )
     suggest_mono = clamped <= 64 or mode in ("ratio_25", "ratio_10")
     return clamped, suggest_mono
 
@@ -1228,6 +1271,7 @@ def run_ffmpeg_with_progress(
     assert proc.stderr is not None
     err_ring: collections.deque[str] = collections.deque(maxlen=400 if capture_stderr_all else 60)
     full_stats_lines: list[str] = []
+    decode_errors = [0]
 
     def _read_stderr() -> None:
         try:
@@ -1235,6 +1279,15 @@ def run_ffmpeg_with_progress(
                 line = ln.rstrip("\r\n")
                 if len(line) > 500:
                     line = line[:500]
+                ll = line.lower()
+                if (
+                    "error while decoding" in ll
+                    or "invalid data found" in ll
+                    or "header missing" in ll
+                    or "corrupt" in ll
+                    or "bitstream" in ll and "error" in ll
+                ):
+                    decode_errors[0] += 1
                 if capture_stderr_all and (
                     "Parsed_volumedetect" in line
                     or "Parsed_silencedetect" in line
@@ -1364,6 +1417,11 @@ def run_ffmpeg_with_progress(
     stats_txt = "\n".join(full_stats_lines) if capture_stderr_all else tail_txt
     if proc.returncode != 0:
         return False, (tail_txt[-450:] if tail_txt else "فشل تنفيذ FFmpeg على هذا الملف."), stats_txt
+    if decode_errors[0] > 0:
+        with job.lock:
+            msg_w = f"⚠️ رصد المحرك {decode_errors[0]} أخطاء قراءة/ترميز في الملف الأصلي أثناء المعالجة — تأكد من سلامة المقطع الناتج."
+            if msg_w not in job.warnings:
+                job.warnings.append(msg_w)
     return True, "", stats_txt
 
 
@@ -1411,6 +1469,130 @@ def sample_audio_volume_db(
         except Exception:
             continue
     return (max(means) if means else None), (max(maxes) if maxes else None)
+
+
+def _sample_segment_mean_db(
+    path: Path,
+    start_sec: float,
+    win_sec: float,
+    audio_track: int = 0,
+    extra_af: str = "",
+    job: JobState | None = None,
+) -> float | None:
+    """يقيس متوسط شدة الصوت (dB) لعينة زمنية قصيرة مع دعم الإلغاء الفوري."""
+    af = f"{extra_af},volumedetect" if extra_af else "volumedetect"
+    try:
+        _, _, txt = _run_cancellable_subprocess(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info",
+                "-ss", f"{max(0.0, start_sec):.2f}", "-t", f"{max(0.5, win_sec):.2f}",
+                "-i", str(path), "-map", f"0:a:{audio_track}", "-vn", "-sn", "-dn",
+                "-af", af, "-f", "null", "-",
+            ],
+            job=job,
+            timeout=8.0,
+        )
+        m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", txt)
+        return float(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _integrity_checkpoints(duration_sec: float) -> tuple[list[float], float]:
+    if duration_sec < 12.0:
+        return [0.0], max(1.0, min(4.0, duration_sec))
+    win = 3.0 if duration_sec >= 60.0 else 2.0
+    fracs = (0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.92)
+    return [min(max(0.0, duration_sec - win - 0.5), duration_sec * f) for f in fracs], win
+
+
+def detect_stereo_phase_cancellation(
+    path: Path,
+    duration_sec: float,
+    channels: int,
+    audio_track: int = 0,
+    job: JobState | None = None,
+) -> tuple[bool, float | None, float]:
+    """
+    يفحص 7 نقاط في الملف الستيريو للتأكد من أن تحويله إلى Mono (L+R)/2
+    لن يسبب إلغاء طور (Phase Cancellation) ويُخفي الكلام في المنتصف.
+    يعيد (has_risk, worst_timestamp_sec, worst_drop_db).
+    """
+    if channels < 2 or duration_sec <= 2.0:
+        return False, None, 0.0
+    offsets, win = _integrity_checkpoints(duration_sec)
+    worst_drop = 0.0
+    worst_ts: float | None = None
+    for off in offsets:
+        if job is not None and job.cancel_requested:
+            return False, None, 0.0
+        st_db = _sample_segment_mean_db(path, off, win, audio_track=audio_track, job=job)
+        if st_db is None or st_db < -55.0:
+            continue
+        mo_db = _sample_segment_mean_db(
+            path, off, win, audio_track=audio_track, extra_af="pan=mono|c0=0.5*c0+0.5*c1", job=job
+        )
+        if mo_db is None:
+            continue
+        drop = st_db - mo_db
+        if drop > worst_drop:
+            worst_drop = drop
+            worst_ts = off
+        if drop >= 5.5:
+            return True, off, round(drop, 1)
+    return False, worst_ts, round(worst_drop, 1)
+
+
+def verify_output_integrity(
+    in_path: Path,
+    out_path: Path,
+    in_duration: float,
+    audio_track: int = 0,
+    check_dropouts: bool = True,
+    job: JobState | None = None,
+) -> tuple[bool, str, float | None]:
+    """
+    فحص سلامة الصوت الناتج قبل تسليمه للمستخدم/Gemini:
+    1) وجود مسار صوتي صالح ومدة غير مقتطعة.
+    2) فحص 7 نقاط زمنية للتأكد أن لا يوجد جزء كان فيه كلام واضح ثم صار صمتاً!
+    يعيد (ok, reason_ar, failed_timestamp_sec).
+    """
+    if job is not None and job.cancel_requested:
+        return False, "تم إلغاء العملية فوراً.", None
+    if not out_path.is_file() or out_path.stat().st_size < 128:
+        return False, "الملف الناتج فارغ أو تالف.", None
+    out_info = probe_media(out_path, job=job)
+    if job is not None and job.cancel_requested:
+        return False, "تم إلغاء العملية فوراً.", None
+    if not out_info["has_audio"]:
+        return False, "الملف الناتج لا يحتوي على مسار صوتي صالح.", None
+    out_dur = float(out_info["duration"] or 0.0)
+    if in_duration >= 10.0 and out_dur > 0:
+        tol = max(4.0, in_duration * 0.04)
+        if abs(out_dur - in_duration) > tol:
+            return (
+                False,
+                f"مدة الملف الناتج ({format_hms(out_dur)}) تختلف عن الأصل ({format_hms(in_duration)}) — احتمال انقطاع جزء من الصوت!",
+                min(in_duration, out_dur),
+            )
+    if check_dropouts and in_duration >= 12.0:
+        offsets, win = _integrity_checkpoints(in_duration)
+        for off in offsets:
+            if job is not None and job.cancel_requested:
+                return False, "تم إلغاء العملية فوراً.", None
+            in_db = _sample_segment_mean_db(in_path, off, win, audio_track=audio_track, job=job)
+            if in_db is None or in_db < -48.0:
+                continue
+            out_db = _sample_segment_mean_db(out_path, off, win, audio_track=0, job=job)
+            if out_db is None:
+                continue
+            if out_db < -62.0 or (in_db - out_db) > 18.0:
+                return (
+                    False,
+                    f"تم اكتشاف انقطاع/انخفاض شديد في الصوت عند الدقيقة {format_hms(off)} (الأصل {in_db:.1f} dB ← الناتج {out_db:.1f} dB).",
+                    off,
+                )
+    return True, "", None
 
 
 def execute_job_worker(
@@ -1506,18 +1688,36 @@ def execute_job_worker(
             )
 
             def resolve_use_mono(suggested_mono: bool = False) -> tuple[bool, int]:
-                """يعيد (use_mono, channels_override 0=keep, 1=mono, 2=stereo)."""
+                """يعيد (use_mono, channels_override 0=keep, 1=mono, 2=stereo) مع حماية إلغاء الطور (Phase)."""
+                in_ch = media["channels"] or 0
                 if channel_mode == "mono":
+                    if in_ch >= 2 and duration >= 2.0 and not job.cancel_requested:
+                        risk, ts, drop = detect_stereo_phase_cancellation(in_path, duration, in_ch, audio_track, job=job)
+                        if risk and ts is not None:
+                            with job.lock:
+                                job.warnings.append(
+                                    f"⚠️ تحذير: تم رصد إلغاء طور (انخفاض {drop} dB) عند {format_hms(ts)} عند التحويل إلى Mono! "
+                                    f"لو اختفى أي كلام اختر وضع القنوات «Stereo» أو «تلقائي»."
+                                )
                     return True, 1
                 if channel_mode == "stereo":
                     return False, 2
                 if channel_mode == "keep":
-                    in_ch = media["channels"] or 0
                     return (in_ch == 1), 0
-                # auto
+                # auto: لا نحوّل ستيريو إلى مونو لو كان فيه خطر اختفاء كلام بسبب إلغاء الطور!
+                if suggested_mono and in_ch >= 2:
+                    risk, ts, drop = detect_stereo_phase_cancellation(in_path, duration, in_ch, audio_track, job=job)
+                    if risk and ts is not None:
+                        with job.lock:
+                            job.warnings.append(
+                                f"🛡️ تم رصد اختلاف طور بين القناتين (انخفاض {drop} dB عند {format_hms(ts)}) — "
+                                f"تم الإبقاء على Stereo تلقائياً لحماية الكلام من الاختفاء في المنتصف!"
+                            )
+                        return False, 0
+                    return True, 1
                 if suggested_mono:
                     return True, 1
-                return (media["channels"] == 1), (1 if media["channels"] == 1 else 0)
+                return (in_ch == 1), (1 if in_ch == 1 else 0)
 
             def build_audio_filters(extra_filters: list[str] | None = None, include_fx: bool = True) -> list[str]:
                 flts: list[str] = []
@@ -1578,7 +1778,7 @@ def execute_job_worker(
                     if deesser_warm:
                         flts.append("equalizer=f=6500:t=q:w=2.0:g=-3.5")
                     if noise_gate:
-                        flts.append("agate=threshold=-42dB:ratio=3:attack=15:release=180")
+                        flts.append("agate=threshold=-52dB:ratio=2:range=0.25:attack=15:release=250")
                     if norm_toggle and "dynaudnorm" not in ",".join(flts) and "loudnorm" not in ",".join(flts):
                         flts.append("dynaudnorm=f=150:g=15:p=0.9")
                     if abs(volume_db) >= 0.1:
@@ -1599,6 +1799,7 @@ def execute_job_worker(
                 flts: list[str],
                 use_track_map: bool = True,
                 skip_meta: bool = False,
+                force_hq: bool = False,
             ) -> list[str]:
                 args: list[str] = []
                 if use_track_map:
@@ -1611,12 +1812,12 @@ def execute_job_worker(
                 if req_sample_rate > 0:
                     target_sr = pick_valid_sample_rate(fmt, req_sample_rate, fallback_sr, kbps or 64, is_mono)
                 elif fmt == "opus":
-                    default_sr = 24000 if (fast_speech_mode and is_mono and kbps <= 64) else 48000
+                    default_sr = 24000 if (fast_speech_mode and not force_hq and is_mono and kbps <= 64) else 48000
                     target_sr = pick_valid_sample_rate(fmt, default_sr, 48000, kbps, is_mono)
-                elif fmt in ("mp3", "m4a", "aac") and fast_speech_mode and is_mono and kbps <= 64:
+                elif fmt in ("mp3", "m4a", "aac") and fast_speech_mode and not force_hq and is_mono and kbps <= 64:
                     target_sr = 24000
                 elif fmt == "wav":
-                    target_sr = 24000 if (fast_speech_mode and is_mono) else 44100
+                    target_sr = 24000 if (fast_speech_mode and not force_hq and is_mono) else 44100
                 else:
                     target_sr = pick_valid_sample_rate(fmt, fallback_sr, 44100, kbps or 64, is_mono)
                 args += ["-ar", str(target_sr)]
@@ -1625,12 +1826,13 @@ def execute_job_worker(
                     args += ["-af", ",".join(flts)]
 
                 if fmt == "mp3":
-                    if mp3_mode == "vbr":
-                        args += ["-c:a", "libmp3lame", "-q:a", str(mp3_vbr_q), "-compression_level", "7" if fast_speech_mode else "2"]
+                    mp3_cl = "2" if (force_hq or not fast_speech_mode) else "4"
+                    if mp3_mode == "vbr" and not force_hq:
+                        args += ["-c:a", "libmp3lame", "-q:a", str(mp3_vbr_q), "-compression_level", mp3_cl]
                     else:
-                        args += ["-c:a", "libmp3lame", "-b:a", f"{kbps}k", "-compression_level", "7" if fast_speech_mode else "2"]
+                        args += ["-c:a", "libmp3lame", "-b:a", f"{kbps}k", "-compression_level", mp3_cl]
                 elif fmt == "opus":
-                    comp_lvl = "0" if fast_speech_mode else "5"
+                    comp_lvl = "5" if (force_hq or not fast_speech_mode) else "3"
                     args += ["-c:a", "libopus", "-b:a", f"{kbps}k", "-vbr", "on", "-compression_level", comp_lvl, "-application", opus_app]
                 elif fmt == "m4a":
                     args += ["-c:a", "aac", "-b:a", f"{kbps}k", "-movflags", "+faststart"]
@@ -1699,6 +1901,67 @@ def execute_job_worker(
                     extra.append(f"afade=t=out:st={st_out:.2f}:d={fade_out_sec:.2f}")
                 return extra, est_dur
 
+            def _encode_and_verify(
+                target_out: Path,
+                fmt: str,
+                kbps: int,
+                ch_ov: int,
+                flts: list[str],
+                msg_text: str,
+                allow_safe_retry: bool = True,
+            ) -> tuple[bool, str]:
+                with job.lock:
+                    job.message = msg_text
+                run_ok, run_err, _ = run_ffmpeg_with_progress(
+                    job,
+                    ["-fflags", "+genpts", "-i", str(in_path), *build_codec_args(fmt, kbps, ch_ov, flts), str(target_out)],
+                    duration,
+                    threads=threads,
+                )
+                if not run_ok or job.cancel_requested:
+                    return run_ok, run_err
+                with job.lock:
+                    job.progress = max(job.progress, 97.5)
+                    job.message = "🛡️ جاري التحقق من سلامة الصوت وعدم وجود أي انقطاع..."
+                v_ok, v_err, _ = verify_output_integrity(
+                    in_path, target_out, duration, audio_track=audio_track, check_dropouts=True, job=job
+                )
+                if v_ok or job.cancel_requested:
+                    return v_ok, v_err
+                if not allow_safe_retry:
+                    return False, v_err
+                # إعادة تلقائية آمنة: Stereo كامل + بدون فلاتر قد تكتم الكلام + معدل بت آمن + أعلى جودة ترميز!
+                safe_kbps = 0 if FORMAT_META[fmt]["lossless"] else max(48 if fmt != "opus" else 32, kbps)
+                target_out.unlink(missing_ok=True)
+                with job.lock:
+                    job.progress = 5.0
+                    job.warnings.append(
+                        f"🛡️ {v_err} — أعاد المحرك المعالجة تلقائياً بوضع الحماية القصوى (Stereo + جودة عالية + بدون فلاتر كاتمة) لحفظ كامل الكلام!"
+                    )
+                    job.message = "🛡️ إعادة المعالجة الآمنة (Stereo + جودة عالية) لحماية الكلام..."
+                retry_ok, retry_err, _ = run_ffmpeg_with_progress(
+                    job,
+                    [
+                        "-fflags", "+genpts", "-i", str(in_path),
+                        *build_codec_args(fmt, safe_kbps, 0, [], force_hq=True),
+                        str(target_out),
+                    ],
+                    duration,
+                    threads=threads,
+                )
+                if not retry_ok or job.cancel_requested:
+                    return retry_ok, retry_err
+                with job.lock:
+                    job.progress = max(job.progress, 98.0)
+                    job.message = "🛡️ إعادة فحص سلامة الصوت الناتج..."
+                rv_ok, rv_err, _ = verify_output_integrity(
+                    in_path, target_out, duration, audio_track=audio_track, check_dropouts=True, job=job
+                )
+                if not rv_ok:
+                    target_out.unlink(missing_ok=True)
+                    return False, f"تعذر إنتاج نسخة سليمة خالية من الانقطاع: {rv_err} جرّب صيغة FLAC/WAV أو وضع «حذف الصمت» أو تقسيم الملف."
+                return True, ""
+
             ok = False
             err = ""
             report_data: dict[str, Any] | None = None
@@ -1707,9 +1970,18 @@ def execute_job_worker(
                 comp_mode = str(cfg.get("compress_mode", "ratio_50"))
                 target_mb = safe_parse_float(cfg.get("target_mb", 15), 15.0, 0.2, 2000.0)
                 manual_br = cfg.get("bitrate", "48k")
+                br_warnings: list[str] = []
                 bitrate_kbps, suggest_mono = compute_target_bitrate_kbps(
-                    job.orig_size, duration, comp_mode, target_mb, manual_br, out_fmt
+                    job.orig_size, duration, comp_mode, target_mb, manual_br, out_fmt, warnings_out=br_warnings
                 )
+                if br_warnings:
+                    with job.lock:
+                        job.warnings.extend(br_warnings)
+                if not FORMAT_META[out_fmt]["lossless"] and 0 < media["bitrate_kbps"] <= 48 and comp_mode in ("ratio_50", "ratio_25", "ratio_10"):
+                    with job.lock:
+                        job.warnings.append(
+                            f"تنبيه: الملف الأصلي مضغوط أصلاً ({media['bitrate_kbps']} kbps) — تم تفعيل الحماية لمنع تدهور وضوح الكلام."
+                        )
                 _, ch_ov = resolve_use_mono(suggest_mono)
                 flts = build_audio_filters()
                 suffix_map = {
@@ -1726,27 +1998,25 @@ def execute_job_worker(
                 tag = suffix_map.get(comp_mode, "compressed")
                 out_path = job.job_dir / f"{stem}_{tag}.{out_fmt}"
                 label_br = "Lossless" if FORMAT_META[out_fmt]["lossless"] else f"{bitrate_kbps} kbps"
-                with job.lock:
-                    job.message = f"جاري الضغط ({label_br} • {out_fmt.upper()})..."
-                ok, err, _ = run_ffmpeg_with_progress(
-                    job,
-                    ["-i", str(in_path), *build_codec_args(out_fmt, bitrate_kbps, ch_ov, flts), str(out_path)],
-                    duration,
-                    threads=threads,
+                ok, err = _encode_and_verify(
+                    out_path, out_fmt, bitrate_kbps, ch_ov, flts,
+                    f"جاري الضغط الآمن ({label_br} • {out_fmt.upper()})...",
                 )
 
             elif action == "convert":
                 bitrate_kbps = parse_bitrate_kbps(cfg.get("bitrate", "64k"), 64)
+                safe_fl = SAFE_SPEECH_MIN_KBPS.get(out_fmt, 16)
+                if not FORMAT_META[out_fmt]["lossless"] and bitrate_kbps < safe_fl:
+                    with job.lock:
+                        job.warnings.append(
+                            f"تنبيه: معدل البت ({bitrate_kbps} kbps) منخفض جداً لتفريغ Gemini — الأفضل ≥ {safe_fl} kbps."
+                        )
                 _, ch_ov = resolve_use_mono(False)
                 flts = build_audio_filters()
                 out_path = job.job_dir / f"{stem}_conv.{out_fmt}"
-                with job.lock:
-                    job.message = f"جاري التحويل إلى {out_fmt.upper()}..."
-                ok, err, _ = run_ffmpeg_with_progress(
-                    job,
-                    ["-i", str(in_path), *build_codec_args(out_fmt, bitrate_kbps, ch_ov, flts), str(out_path)],
-                    duration,
-                    threads=threads,
+                ok, err = _encode_and_verify(
+                    out_path, out_fmt, bitrate_kbps, ch_ov, flts,
+                    f"جاري التحويل الآمن إلى {out_fmt.upper()}...",
                 )
 
             elif action == "extract":
@@ -2053,13 +2323,9 @@ def execute_job_worker(
                 _, ch_ov = resolve_use_mono(False)
                 out_path = job.job_dir / f"{stem}_clean.{out_fmt}"
                 flts = build_audio_filters()
-                with job.lock:
-                    job.message = "جاري تنقية الصوت وموازنة الشدة..."
-                ok, err, _ = run_ffmpeg_with_progress(
-                    job,
-                    ["-i", str(in_path), *build_codec_args(out_fmt, bitrate_kbps, ch_ov, flts), str(out_path)],
-                    duration,
-                    threads=threads,
+                ok, err = _encode_and_verify(
+                    out_path, out_fmt, bitrate_kbps, ch_ov, flts,
+                    "جاري تنقية الصوت وموازنة الشدة بأمان...",
                 )
 
             elif action == "silence":
@@ -2486,7 +2752,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="af-token" content="__AF_TOKEN__" />
 <meta name="af-instance" content="__AF_INSTANCE__" />
-<title>مصنع الصوتيات Pro v6.4</title>
+<title>مصنع الصوتيات Pro v6.5</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏭</text></svg>" />
 <style>
   :root {
@@ -2744,7 +3010,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <header>
-    <h1>🏭 مصنع الصوتيات Pro v6.4</h1>
+    <h1>🏭 مصنع الصوتيات Pro v6.5</h1>
     <p>أوفلاين 100% على موبايلك — محصّن، شامل 10 أدوات + فحص وفصول، ومريح تماماً</p>
     <div class="top-bar">
       <span class="pill" id="engineBadge">جاري الفحص...</span>
@@ -2824,7 +3090,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label for="targetMb">الحجم المستهدف (بالميجابايت)</label>
         <input type="number" id="targetMb" value="15" min="0.2" max="2000" step="0.5" />
       </div>
-      <div class="hint" id="compressHint"></div>
+      <div class="hint" id="compressHint">🛡️ حماية سلامة الكلام مفعّلة تلقائياً (فحص 7 نقاط + حماية Stereo من إلغاء الطور + جودة جاهزة لتفريغ Gemini).</div>
     </div>
 
     <!-- تحويل -->
@@ -3486,7 +3752,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         return;
       }
       document.getElementById("engineBadge").textContent =
-        d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.4"} جاهز` : "⚠️ FFmpeg غير مثبت";
+        d.ffmpeg ? `✅ محرك Turbo v${d.version || "6.5"} جاهز` : "⚠️ FFmpeg غير مثبت";
       if (d.free_disk) document.getElementById("diskBadge").textContent = `💾 متاح: ${d.free_disk}`;
       if (d.export_dir) exportFolderLabel = d.export_dir;
       if (d.encoders && reason === "init") {
@@ -4007,6 +4273,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let cHint = hintMap[compressMode] || "";
     if (currentAction === "compress" && isLossless) {
       cHint = "⚠️ صيغة WAV/FLAC بدون فقدان جودة ولا تتأثر بنسبة الضغط؛ اختر MP3 أو OPUS أو M4A للتصغير.";
+    }
+    if (!cHint) {
+      cHint = "🛡️ حماية سلامة الكلام مفعّلة تلقائياً (فحص 7 نقاط + حماية Stereo من إلغاء الطور + جودة جاهزة لتفريغ Gemini).";
     }
     document.getElementById("compressHint").textContent = cHint;
     renderMergeQueue();
